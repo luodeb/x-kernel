@@ -323,7 +323,7 @@ fn ensure_init() -> Arc<Process> {
     Process::new_init(1)
 }
 
-fn build_prepared_test_user_task() -> (Arc<Process>, TaskInner) {
+pub(crate) fn build_prepared_test_user_task() -> (Arc<Process>, TaskInner) {
     let parent = ensure_init();
     let task_number =
         kidentity::allocate_root_pid_handle().expect("test leader identity should allocate");
@@ -1477,6 +1477,7 @@ fn test_final_thread_preparation_failure_rolls_back_child_relation() {
             namespace_flags: kns::NamespaceFlags::empty(),
             exit_signal: Some(ksignal::Signo::SIGCHLD),
         },
+        None,
         |runtime, identity| {
             observation = Some((
                 runtime.process().clone(),

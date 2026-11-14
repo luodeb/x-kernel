@@ -62,6 +62,7 @@ unittest::path_mod_test!(
 );
 
 /// Capability-target validation helpers.
+pub mod agent_task;
 pub mod capability;
 mod cgroup;
 mod credentials;
@@ -100,6 +101,7 @@ pub mod wait_reap;
 #[macro_use]
 extern crate klogger;
 
+pub use agent_task::{AgentTaskFd, AgentTaskIdentity};
 pub use cgroup::{cgroup_member_process_ids, current_cgroup, migrate_cgroup_process};
 pub use credentials::{current_cred, current_real_cred};
 pub use kidentity::PidHandle as PidIdentity;

@@ -34,7 +34,9 @@ ksignal.workspace = true
 klogger.workspace = true
 kns.workspace = true
 kvfs.workspace = true
+sha2.workspace = true
 posix-types.workspace = true
+macros.workspace = true
 kspin = { workspace = true }
 ksync.workspace = true
 ktask.workspace = true

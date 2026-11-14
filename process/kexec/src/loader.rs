@@ -235,6 +235,11 @@ impl ExecRequest {
                 open_exec_file(&location, self.cred.clone())?
             }
         };
+        // Enforce `fs.exec` on the opened image, not on the path that named it.
+        // The loader and the check hold the same object, so there is no window
+        // between the decision and the use -- and no way to swap the file
+        // underneath a check that already passed.
+        kprocess::agent_task::check_current_exec(&executable)?;
         Ok(BinPrm {
             location,
             executable,

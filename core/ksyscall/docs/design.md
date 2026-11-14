@@ -534,6 +534,313 @@ a growing permitted set is intersected with the pre-exec set; effective/group
 IDs reset to real IDs when `no_new_privs` is set or the pre-exec credential
 lacks effective `CAP_SETUID`.
 
+## Private syscall range
+
+Linux reserves `__NR_arch_specific_syscall ..= __NR_arch_specific_syscall + 15`
+(`244..=259` on the generic table) for syscalls an architecture defines for
+itself. The constant is a range base, not a syscall, so it never appears in the
+generated `linux_sysno::Sysno` table — that absence is why the numbers are free.
+
+The range is per-architecture and this tree already fills it elsewhere: `arm`
+maps `244..=247` to the `io_*` family and `riscv64` maps `258..=259` to
+`riscv_hwprobe` and `riscv_flush_icache`. Only `aarch64` and `loongarch64` leave
+it empty, so `private_syscall` claims it on those architectures only.
+
+Two properties matter when reviewing changes here:
+
+- **seccomp runs first.** `private_syscall::dispatch` evaluates the filter chain
+  before the handler: a filter that cannot observe a syscall cannot deny it, so
+  dispatching ahead of `evaluate_seccomp` would open a hole in every sandbox.
+- **unknown numbers keep the old order.** Ordinary unknown syscall numbers still
+  report `ENOSYS` before seccomp, so this path does not change their behaviour.
+  Unifying the two orders is tracked separately.
+
+### Numbering
+
+| number | call | arguments | returns |
+|--------|------|-----------|---------|
+| 244 | `agent_task_create` | `const char *spec, const char *agent, uint64_t ns_flags` | task fd |
+| 245 | `agent_task_enter` | `int fd` | `0` |
+| 246 | `agent_task_status` | `int fd, char *buf, size_t len` | untruncated length |
+| 247 | `agent_task_image_id` | `int fd, char *buf, size_t len` | untruncated length |
+| 248 | `agent_fork` | `int fd` | child pid in the parent, `0` in the child |
+| 249 | `agent_task_self` | `char *buf, size_t len` | untruncated length |
+| 250 | `agent_task_audit` | `char *buf, size_t len` | untruncated length |
+| 251 | `agent_task_revoke` | `int fd` | `0` |
+| 252 | `agent_task_end` | `int fd` | processes targeted by the kill |
+
+Unused slots report `ENOSYS`, so a caller can probe for support without
+confusing "not implemented" with "denied".
+
+`spec` is a NUL-terminated text blob, one capability per line
+(`fs.read /work`, `fs.write /work`, `fs.exec sha256:...`, `net.connect host:port`,
+`spawn N`). Text is a deliberate ABI choice: it keeps the format debuggable,
+avoids a packed-struct versioning problem, and lets the same file drive both the
+userspace prototype and the kernel. Parsing happens on `agent_task_create`,
+which is not a hot path; the parsed form is what gets inherited.
+
+### Semantics
+
+`agent_task_create` derives a child identity from the caller's identity and
+returns an fd that owns it. Entries the caller's identity does not cover are
+**dropped, not rejected**: over-asking is futile rather than fatal, because
+rejecting the whole request pushes callers toward asking for less than they
+need. The returned task is always a subset of the caller's authority.
+
+`agent_task_enter` installs the fd's identity on the calling process, and only
+when the current identity already covers it. This is the single place authority
+could widen, so it is the single place that checks; it is also the only way to
+*narrow* a process, which a runtime needs in order to hand a child less
+authority than it holds itself.
+
+`agent_task_status` copies a textual description into the caller's buffer and
+returns the untruncated length, so a short buffer truncates rather than fails.
+
+`agent_task_image_id` reports the `sha256:<hex>` identity the kernel itself
+would use for an opened file. It exists because a runtime has to build an
+`fs.exec` entry from something, and the only honest source is the kernel's own
+answer: hashing in userspace would create two implementations that can disagree,
+and the disagreement would be the bypass.
+
+### Fork binding
+
+`agent_fork` forks a child that is **born** holding the identity named by `fd`.
+It exists because `fork` + `agent_task_enter` has a window: between the two
+calls the child is running with its parent's full authority and has merely not
+dropped it yet. That is a real interval, not a theoretical one -- the child can
+execute anything the parent can during it.
+
+The binding happens inside `fork_process_runtime`, after the child `Process`
+exists and before it is published:
+
+```text
+fork_with_tree_parent() -> bind_agent_task() -> AttachedForkProcess::new()
+                                                            |
+                                                    (nothing can run yet)
+```
+
+Two consequences worth stating:
+
+- **The coverage check happens before the fork.** Once the child is attached to
+  the process tree there is no identity to check it against that would not also
+  risk leaking a half-built child on the error path, so `agent_fork` proves
+  `caller_task.covers(task)` while only the caller's identity is in scope, and
+  the fork path then binds without re-checking (`Process::bind_agent_task`).
+- **`agent_task_self` exists because of it.** A child cannot report what it was
+  born with unless it can ask; having the parent tell it would be exactly the
+  kind of user-space bookkeeping this design removes.
+
+### Enforcement: `fs.read` / `fs.write`
+
+Opens are decided in `VfsFileBuilder::vfs_open` (`fs/kvfs/src/file.rs:680`), on
+the **resolved** path, in the same call that binds the descriptor to it. kvfs
+cannot know about agent tasks, so the check is inverted like the device policy:
+kvfs exports `OpenAccessPolicy`, and `kprocess` registers one at boot
+(`#[macros::register_init]`). With no policy registered, opens are unrestricted.
+
+What makes this different from a path check is not where the hook sits but what
+the grant is bound to. When a task is derived, every `fs.read` / `fs.write` entry
+is resolved once (`AgentTaskIdentity::bind_anchors`) into an [`Anchor`]:
+
+| Target at grant time | Anchor | Matches |
+|---|---|---|
+| an existing inode | `Node { sb, ino }` | that inode, and every descendant if it is a directory |
+| a path that does not exist yet | `Entry { sb, parent_ino, name }` | that parent inode plus that name |
+
+Enforcement then compares inodes, never strings.
+
+The consequence is the one worth demonstrating: a grant on `/work` **follows the
+directory** when it is renamed, and a different directory that takes the name
+`/work` is **not** covered. A path-based rule gives the opposite answer on both
+counts, which is exactly how the userspace supervisor was defeated
+(`agent-task-demo --kernel-read` reproduces it in the guest).
+
+Three details:
+
+- `O_PATH` descriptors are exempt. They carry no read or write right in Linux,
+  and the object behind one is only reachable through another open, which is
+  checked again.
+- An entry that could not be resolved keeps `anchor: None` and grants nothing.
+  Failing closed matters here: a grant that cannot be bound to an object would
+  have to be checked by name, which is the thing being avoided.
+- Resolution runs outside the grant lock. Path lookup allocates and may take
+  filesystem locks; doing that under a `SpinNoIrq` would be a deadlock, not a
+  performance question.
+
+Pseudo files created by the kernel (`alloc_file_pseudo`) are not checked: they
+have no user-supplied path and no backing content.
+
+### Limits and usage
+
+`spawn N` and `mem BYTES` are **limits**, not authorities: they live in
+`Budget { processes, memory_bytes }` next to the grant set rather than inside it,
+and a child's value is clamped to its parent's.
+
+Usage is not a counter. `AgentTaskIdentity::usage()` counts the live process set
+each time it is asked:
+
+```text
+usage().processes      = processes whose identity is within this task
+usage().memory_bytes   = sum of their mapped bytes
+```
+
+That is the whole convergence. The previous design kept a `live` counter and had
+to give the unit back on exit, on every failed fork, and on every path a later
+change might add; three of those four were already load-bearing. Deriving the
+number deletes the class of bug instead of documenting it. What it costs is a
+scan of the published process table, only for restricted tasks.
+
+Two enforcement points:
+
+| where | check | errno |
+|---|---|---|
+| `fork` / `clone` / `agent_fork` | `usage().processes + 1` against every ancestor's `processes` | `EAGAIN` |
+| `mmap` | `usage().memory_bytes + length` against every ancestor's `memory_bytes` | `ENOMEM` |
+
+Each walks the ancestor chain, so the root's limit binds the whole subtree and a
+child with a larger number is simply clamped.
+
+**Known limitation:** the check is not a reservation. Concurrent forks can each
+observe room and overshoot by the number in flight, because a process that does
+not exist yet is not counted. Closing that needs the count to live where the
+creation is serialised, which is what the cgroup pids controller already does --
+the honest fix is to read usage from there rather than to reintroduce a counter.
+
+### Where the process count comes from
+
+`usage().processes` prefers the task's **cgroup**:
+
+- `agent_task_create` creates `agent-task-<id>` under the caller's cgroup and
+  sets `pids_max` to the requested limit (best effort).
+- `agent_fork` migrates the child into it; `agent_task_enter` migrates the
+  calling process, so "runs under the task" and "is counted by the task" cannot
+  disagree.
+- `pids_current` counts live **and reserved** tasks, which is what closes the
+  check-then-create race the derived count cannot see.
+
+The fallback matters and is therefore **visible**: with no active pids
+controller, `describe` reports `pids limited by counting` instead of
+`pids limited by cgroup`. The guest this was developed against has no active
+hierarchy, so the verified path today is the fallback; the cgroup path is
+implemented but dormant there.
+
+One semantic point that fell out of the move: **entering a task consumes a
+slot.** `spawn 4` bounds four live processes including the one that entered, so
+it admits three children. That is what the cgroup would enforce, and the demo
+now asserts it instead of assuming the entering process is free.
+
+### Enforcement: `net.connect`### Enforcement: `net.connect`
+
+A grant is bound to a **literal address** (`10.0.0.5:443`), and the check runs in
+`connect_with_cred`, on the address the kernel is about to dial.
+
+A name cannot be the unit. Verifying `api.internal:443` would require resolving
+it inside the kernel, on the syscall path, which puts DNS in the TCB and lets a
+racing resolver decide what the check compares -- the same shape of bug that made
+path-based checks useless. A hostname in a spec therefore grants **nothing**; a
+runtime that wants to reach a name resolves it first and derives an entry for the
+resulting address.
+
+Matching is exact: one endpoint, no subnets, no port ranges.
+
+A **hostname is rejected at parse time** (`EINVAL`), not accepted and bound to
+nothing. Binding nothing would be the worst of the two: the spec would still
+read as granted while every connect failed, and the failure would show up far
+from its cause. The rule follows from the layer split -- a name belongs to the
+intent the runtime received; an address belongs to the contract the kernel can
+verify.
+
+### Identity: initiator and agent
+
+`AgentTaskIdentity` records `initiator: u32` and `agent: Option<Box<str>>`.
+
+- The **initiator** comes from the caller's credentials at creation, never from
+  the spec: an agent that could name its own initiator could name someone else's.
+- The **agent** is a label passed as the second argument of `agent_task_create`.
+  It is not authority; it exists so the system, not the agent's own logs, can
+  answer "which agent did this".
+
+### Revocation
+
+`agent_task_revoke(fd)` marks the task revoked; every later check refuses,
+whatever the grants say. All six entry points check it before anything else, so
+revocation is not "remove the grants" -- the grants stay readable, they simply
+stop working. That distinction matters for audit: the record still shows what the
+task was allowed, and the revocation shows when that stopped being true.
+
+Revocation denies authority only. It does **not** kill the processes: ending them
+is a resource decision, and a contract that silently killed on revoke would make
+callers afraid to use it. The boot task cannot be revoked -- something has to
+remain able to run.
+
+### Ending a task
+
+`agent_task_end(fd)` is revocation plus reclamation: it marks the task revoked,
+then delivers `SIGKILL` to every process **running under it**, and records how
+many were targeted.
+
+Two rules decide who dies, and both took a wrong answer to find:
+
+- **Ownership is the identity a process runs under, not the one that paid for
+  it.** `agent_fork` charges the parent's budget but binds the child to the
+  task; matching on the charge reclaimed nothing at all.
+- **The subtree counts.** A child task's processes are still work the parent
+  authorised, so `is_within` walks the parent chain. Ending at the root of a
+  task tree reclaims the tree.
+
+The caller survives unless it is itself running under the task -- which is what
+lets a runtime end a task from one of its own threads.
+
+### Provenance
+
+Denials and derivations are appended to a fixed-size ring in the kernel
+(`agent_task::record`), readable with `agent_task_audit`:
+
+```text
+1 task=0 uid=0 agent=0000000000000000 derive 1 allow
+2 task=1 uid=0 agent=28827a5ac73bed8b revoke 0 allow
+3 task=1 uid=0 agent=28827a5ac73bed8b open c0 deny
+```
+
+Each record carries the user, the agent label (hashed: the ring is fixed-size),
+the task, the operation, and a target -- inode for `open`, packed address for
+`connect`, digest prefix for `exec`, child id for `derive`. Without the target the
+ring would only answer "which task was refused", never "what was refused".
+
+The events kept are exactly the ones a compromised runtime would stop writing
+down. A full audit trail (file contents, arguments, replay) is userspace's job;
+this ring answers "what did the kernel refuse, and for which task".
+
+### Enforcement: `fs.exec`
+
+`fs.exec` is enforced in `ExecRequest::prepare` on the **already-opened** file,
+after `open_exec_file` and before the `BinPrm` is built
+(`process/kexec/src/loader.rs:242`). Three properties make this different from a
+path check:
+
+- the identity is computed from the same bytes the loader is about to map, so
+  there is no window between decision and use;
+- an unrestricted task returns before hashing, so boot and every un-narrowed
+  process pay nothing;
+- a kernel-task context (`try_as_thread()` is `None`) is allowed through: boot
+  spawns init by exec'ing from a kernel task, and that path has no task identity
+  to check. Using `as_thread()` here panics, which is how this was found.
+
+Reading uses `VfsFile::read_from` with a caller-owned offset, so hashing does
+not disturb the loader's own file position.
+
+### Inheritance
+
+`Process` carries the identity as a **non-optional** field, and
+`Process::prepare_with_task_number` is the only place a process is constructed.
+A child therefore cannot exist without an identity, and a new fork path cannot
+forget to derive one: both would be compile errors rather than review items.
+
+`ut-tests/dispatch/tests.rs` covers the range boundaries and the
+seccomp-visibility property; `process/kprocess/ut-tests/agent_task.rs` covers
+parsing, covering, narrowing, the drop-not-reject rule, and the non-widening
+invariant.
+
 ## Resource-limit syscall copy ordering
 
 `prlimit64` reads the optional new-limit object before publishing any old-limit

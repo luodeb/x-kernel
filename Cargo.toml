@@ -331,6 +331,9 @@ arm-gic-driver = "0.17.13"
 arrayvec = { version = "0.7.8", default-features = false }
 bitflags = "2.10"
 ringbuf = { version = "0.4.8", default-features = false, features = ["alloc"] }
+# Content identity for `fs.exec`: an image is named by what it is, not by
+# what it is called. Already in the lock file via `tee_crypto`.
+sha2 = { version = "0.11", default-features = false }
 bytemuck = { version = "1.23", features = ["unsound_ptr_pod_impl"] }
 cfg-if = "1.0"
 zerocopy = { version = "0.8", features = ["derive"] }

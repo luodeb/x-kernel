@@ -1,0 +1,1459 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
+// See LICENSES for license details.
+
+//! Agent task identity.
+//!
+//! This is the object Linux does not have: a task that owns a capability set,
+//! knows its parent, and can only ever be narrowed. It is attached to
+//! [`Process`](crate::Process) as a **non-optional** field, so a process cannot
+//! exist without one and a fork cannot forget to derive it -- the invariant is
+//! a property of the type, not of a code review.
+//!
+//! Capabilities are written as text, one per line, in the same grammar the
+//! userspace prototype uses:
+//!
+//! ```text
+//! fs.read     /work/src
+//! fs.write    /work
+//! net.connect api.internal:443
+//! fs.exec     sha256:0f3a...
+//! spawn       4
+//! ```
+//!
+//! Text is deliberate. It keeps the ABI debuggable, avoids a packed-struct
+//! versioning problem, and lets the same file drive both the prototype and the
+//! kernel. The cost is parsing on every create, which is fine: creating a task
+//! is not a hot path, and the parsed form is what gets inherited.
+
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::{
+    net::IpAddr,
+    sync::atomic::{AtomicU8, AtomicU64, Ordering},
+};
+
+use kerrno::{KError, KResult};
+use kspin::SpinNoIrq;
+use ksync::static_lock;
+use kvfs::{
+    Filename, LookupFlags, LookupIntent, OpenAccess, OpenAccessPolicy, Path as VfsPath, SuperBlock,
+    VfsFile,
+};
+use sha2::{Digest, Sha256};
+
+/// Maximum number of capability entries a task may hold.
+///
+/// Bounded on purpose: an unbounded set turns every adjudication into a linear
+/// scan of attacker-controlled size, and the kernel would rather reject a
+/// request than become a parser for one.
+pub const MAX_ENTRIES: usize = 32;
+
+/// Maximum length of the text specification accepted by
+/// [`AgentTaskIdentity::derive`].
+pub const MAX_SPEC_LEN: usize = 4096;
+
+/// Largest image [`identity_of`] will hash.
+///
+/// Hashing happens on the exec path, so an unbounded read is a denial of
+/// service dressed up as a security check: a caller could point `execve` at a
+/// huge file and stall a CPU. Beyond this the exec is refused rather than
+/// allowed unchecked.
+pub const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Reads `file` and returns its content identity as `sha256:<hex>`.
+///
+/// The hash is taken from the **already-open** file, using a caller-owned
+/// offset so the loader's own position is untouched. That matters beyond
+/// tidiness: hashing a separately opened path would leave a window in which the
+/// name and the bytes disagree, which is exactly the class of bug this whole
+/// design exists to remove.
+///
+/// # Errors
+///
+/// Returns `KError::NoMemory` for an image over [`MAX_IMAGE_BYTES`] and
+/// forwards read errors.
+pub fn identity_of(file: &VfsFile) -> KResult<String> {
+    let size = file.size();
+    if size > MAX_IMAGE_BYTES {
+        return Err(KError::NoMemory);
+    }
+    let mut hasher = Sha256::new();
+    let mut buffer = alloc::vec![0u8; 64 * 1024];
+    let mut position = 0u64;
+    loop {
+        let read = file.read_from(&mut buffer, &mut position)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(7 + digest.len() * 2);
+    out.push_str("sha256:");
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    Ok(out)
+}
+
+/// Renders the calling process's task for `agent_task_self`.
+///
+/// # Errors
+///
+/// Returns `KError::Unsupported` outside a user thread: a kernel task has no
+/// agent task to describe.
+pub fn describe_current() -> KResult<String> {
+    use ktask::current;
+
+    use crate::AsThread;
+
+    let task_ref = current();
+    let Some(thread) = task_ref.try_as_thread() else {
+        return Err(KError::Unsupported);
+    };
+    Ok(thread.process().agent_task().describe())
+}
+
+/// Enforces `fs.exec` for the calling process against `file`.
+///
+/// An unrestricted task (the boot task and everything it has not narrowed)
+/// returns immediately without hashing, so this costs nothing on the paths that
+/// existed before the contract.
+///
+/// # Errors
+///
+/// Returns `KError::PermissionDenied` when the current task is restricted and
+/// holds no `fs.exec` entry covering the image's content identity.
+pub fn check_current_exec(file: &VfsFile) -> KResult<()> {
+    use ktask::current;
+
+    use crate::AsThread;
+
+    // Boot spawns init by exec'ing from a *kernel* task, which has no thread
+    // runtime and therefore no agent task. There is nothing to restrict there:
+    // a kernel task cannot be created by a user task, and the alternative --
+    // `as_thread()`, which panics -- would turn the contract into a boot crash.
+    let task_ref = current();
+    let Some(thread) = task_ref.try_as_thread() else {
+        return Ok(());
+    };
+    let process = thread.process().clone();
+    let task = process.agent_task();
+    if task.is_unrestricted() {
+        return Ok(());
+    }
+    let image = identity_of(file)?;
+    if task.is_revoked() {
+        let target = u64::from_str_radix(&image[7..23.min(image.len())], 16).unwrap_or(0);
+        record(&task, "exec", target, false);
+        return Err(KError::PermissionDenied);
+    }
+    match task.check_exec(&image) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let target = u64::from_str_radix(&image[7..23.min(image.len())], 16).unwrap_or(0);
+            record(&task, "exec", target, false);
+            Err(err)
+        }
+    }
+}
+
+/// Capacity of the kernel's provenance ring.
+pub const AUDIT_CAPACITY: usize = 128;
+
+/// One recorded decision.
+///
+/// Kept in the kernel rather than in the runtime because the interesting events
+/// are exactly the ones a compromised runtime would stop writing down: a
+/// derivation, and a refusal.
+#[derive(Clone, Copy)]
+pub struct AuditEvent {
+    /// Monotonic sequence number.
+    pub seq: u64,
+    /// Task the decision was about.
+    pub task: u64,
+    /// User the task runs for, so the record does not need the task to exist.
+    pub initiator: u32,
+    /// Agent label, hashed: the ring is fixed-size and cannot hold strings.
+    ///
+    /// A hash is enough to tell "same agent" from "different agent"; resolving
+    /// it back to a name is the runtime's log's job.
+    pub agent: u64,
+    /// What was attempted: `derive`, `fork`, `exec`, `open`, `connect`, `setns`.
+    pub kind: &'static str,
+    /// What it was attempted on: inode, packed peer address, image digest
+    /// prefix, child task id. `0` when the operation has no single object.
+    pub target: u64,
+    /// Whether it was allowed.
+    pub allowed: bool,
+}
+
+/// FNV-1a, used only to fold an agent label into the ring.
+fn label_hash(label: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in label.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
+}
+
+struct AuditRing {
+    entries: [Option<AuditEvent>; AUDIT_CAPACITY],
+    next: usize,
+    seq: u64,
+}
+
+impl AuditRing {
+    const fn new() -> Self {
+        Self {
+            entries: [None; AUDIT_CAPACITY],
+            next: 0,
+            seq: 1,
+        }
+    }
+}
+
+static_lock! {
+static AUDIT: ksync::RwLock<AuditRing> = ksync::RwLock::new(AuditRing::new());
+}
+
+/// Records one decision.
+pub fn record(target: &AgentTaskIdentity, kind: &'static str, object: u64, allowed: bool) {
+    let mut ring = AUDIT.write();
+    let seq = ring.seq;
+    ring.seq = ring.seq.saturating_add(1);
+    let next = ring.next;
+    ring.entries[next] = Some(AuditEvent {
+        seq,
+        task: target.id,
+        initiator: target.initiator,
+        agent: target.agent.as_deref().map_or(0, label_hash),
+        kind,
+        target: object,
+        allowed,
+    });
+    ring.next = (next + 1) % AUDIT_CAPACITY;
+}
+
+/// Renders the ring oldest-first for `agent_task_audit`.
+pub fn render_audit() -> String {
+    use alloc::fmt::Write;
+
+    let ring = AUDIT.read();
+    let mut out = String::new();
+    for offset in 0..AUDIT_CAPACITY {
+        let index = (ring.next + offset) % AUDIT_CAPACITY;
+        if let Some(event) = ring.entries[index] {
+            let _ = writeln!(
+                out,
+                "{} task={} uid={} agent={:016x} {} {:x} {}",
+                event.seq,
+                event.task,
+                event.initiator,
+                event.agent,
+                event.kind,
+                event.target,
+                if event.allowed { "allow" } else { "deny" }
+            );
+        }
+    }
+    out
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The object a granted path resolved to when the grant was made.
+///
+/// Enforcement compares this against the object an `open` actually resolved,
+/// never against the path string. That difference is the whole point: a grant
+/// on `/work` follows the directory when it is renamed to `/work2`, and stops
+/// applying when a *different* directory takes the name `/work`.
+///
+/// The superblock is held weakly: an anchor must not keep a filesystem alive,
+/// and if it is gone the anchor never matches again (deny).
+#[derive(Clone)]
+pub enum Anchor {
+    /// A resolved inode: matches itself and -- for a directory -- every
+    /// descendant, which is how a grant on a directory covers its subtree.
+    Node {
+        /// Superblock the inode belongs to.
+        sb: Weak<SuperBlock>,
+        /// Inode number within that superblock.
+        ino: u64,
+    },
+    /// A directory entry that did not exist when the grant was made.
+    ///
+    /// Bound to the parent's inode plus the name, because there is no inode to
+    /// bind to yet. That pair is what `lookup` itself compares, so this is not a
+    /// weaker check -- it is the same one.
+    Entry {
+        /// Superblock of the containing directory.
+        sb: Weak<SuperBlock>,
+        /// Inode number of the containing directory.
+        parent_ino: u64,
+        /// Name of the entry within that directory.
+        name: Box<str>,
+    },
+}
+
+impl Anchor {
+    fn node(path: &VfsPath) -> Self {
+        Self::Node {
+            sb: super_block_weak(path),
+            ino: path.dentry().inode(),
+        }
+    }
+
+    fn entry(parent: &VfsPath, name: &str) -> Self {
+        Self::Entry {
+            sb: super_block_weak(parent),
+            parent_ino: parent.dentry().inode(),
+            name: name.into(),
+        }
+    }
+
+    /// Whether `path` is the anchored object, or below it.
+    fn permits(&self, path: &VfsPath) -> bool {
+        match self {
+            Self::Node { sb, ino } => {
+                let mut current = Some(path.dentry().clone());
+                while let Some(dentry) = current {
+                    if dentry.inode() == *ino && same_super_block(dentry.super_block(), sb) {
+                        return true;
+                    }
+                    current = dentry.parent();
+                }
+                false
+            }
+            Self::Entry {
+                sb,
+                parent_ino,
+                name,
+            } => {
+                let dentry = path.dentry();
+                dentry.name_snapshot().as_str() == &**name
+                    && dentry.parent().is_some_and(|parent| {
+                        parent.inode() == *parent_ino && same_super_block(parent.super_block(), sb)
+                    })
+            }
+        }
+    }
+}
+
+/// One entry's resolved form: index, filesystem anchor, network peer.
+type ResolvedTarget = (usize, Option<Anchor>, Option<(IpAddr, u16)>);
+
+fn super_block_weak(path: &VfsPath) -> Weak<SuperBlock> {
+    Arc::downgrade(path.mount().super_block())
+}
+
+fn same_super_block(current: Option<Arc<SuperBlock>>, anchor: &Weak<SuperBlock>) -> bool {
+    match (current, Weak::upgrade(anchor)) {
+        (Some(current), Some(anchor)) => Arc::ptr_eq(&current, &anchor),
+        _ => false,
+    }
+}
+
+/// Parses `host:port` into a literal peer.
+///
+/// Only literals are accepted. A hostname cannot be verified by the kernel
+/// without resolving it, and resolving it on the syscall path would put DNS
+/// inside the TCB and let a racing resolver decide what the check compares --
+/// the same shape of bug that made the path-based checks useless. A task that
+/// wants to reach a name resolves it first and derives an entry for the
+/// resulting address.
+fn parse_peer(target: &str) -> Option<(IpAddr, u16)> {
+    let (host, port) = target.rsplit_once(':')?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let ip: IpAddr = host.parse().ok()?;
+    let port: u16 = port.parse().ok()?;
+    Some((ip, port))
+}
+
+/// Resolves `name` against the caller's filesystem context.
+///
+/// Returns `None` when nothing can be anchored -- a path whose parent does not
+/// resolve either. The caller drops such an entry: a grant that cannot be bound
+/// to an object would have to be checked by name, which is what this design
+/// exists to avoid.
+fn resolve_anchor(name: &str) -> Option<Anchor> {
+    let fs = crate::current_fs_context();
+    let cred = crate::current_cred();
+    let (root, pwd) = {
+        let fs = fs.lock();
+        (fs.root().clone(), fs.pwd().clone())
+    };
+    let filename = Filename::new(name);
+    if let Ok(path) =
+        filename.lookup_at(&root, &pwd, LookupIntent::Open, LookupFlags::empty(), &cred)
+    {
+        return Some(Anchor::node(&path));
+    }
+    // Nothing there yet (`fs.write` on a file that will be created): anchor the
+    // containing directory and the final name -- the pair `lookup` compares.
+    let found = filename
+        .parent_at(&root, &pwd, LookupIntent::Open, &cred)
+        .ok()?;
+    let parent = found.parent().clone();
+    let name = alloc::string::String::from(found.name());
+    Some(Anchor::entry(&parent, &name))
+}
+
+/// What a capability grants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Read a path subtree.
+    FsRead,
+    /// Write a path subtree.
+    FsWrite,
+    /// Execute a specific image, identified by content.
+    FsExec,
+    /// Open a connection to one peer.
+    NetConnect,
+    /// Create at most this many descendants.
+    Spawn,
+    /// Map at most this many bytes across the subtree.
+    Memory,
+}
+
+/// One grant.
+#[derive(Clone)]
+pub struct Capability {
+    kind: Kind,
+    /// Path prefix for `fs.*`, `host:port` for `net.connect`, content identity
+    /// for `fs.exec`, and a decimal count for `spawn`.
+    target: String,
+    /// Peer a `net.connect` entry resolved to.
+    ///
+    /// `None` for other kinds, and for a target that is not a literal address.
+    /// A name cannot be checked by the kernel -- resolving it here would put DNS
+    /// on the syscall path and inside the TCB -- so a name grants nothing.
+    peer: Option<(IpAddr, u16)>,
+    /// Object `target` resolved to, for the kinds that name one.
+    ///
+    /// `None` means the entry was never bound (a unit-test fixture) or could not
+    /// be resolved; enforcement treats that as "grants nothing", never as
+    /// "grants everything".
+    anchor: Option<Anchor>,
+}
+
+impl PartialEq for Capability {
+    /// Two entries are the same grant when they grant the same thing to the
+    /// same target. How the target happens to be bound is not part of the
+    /// entry's identity -- and in a unit-test fixture it is not bound at all.
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.target == other.target
+    }
+}
+
+impl Eq for Capability {}
+
+impl Capability {
+    /// What this entry grants.
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// What the grant applies to: a path prefix, a peer, or a content id.
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    /// Whether `self` already permits everything `other` permits.
+    ///
+    /// This is the only comparison the contract needs, and it is deliberately
+    /// **not** equality: a parent holding `/work` covers a child asking for
+    /// `/work/report.md`. Adjudicating by equality would reject every real
+    /// request, which is exactly the bug the userspace prototype started with.
+    pub fn covers(&self, other: &Self) -> bool {
+        if self.kind != other.kind {
+            return false;
+        }
+        match self.kind {
+            // Exec is content-addressed: a name never covers anything, not even
+            // itself by a different spelling.
+            Kind::FsExec => self.target == other.target,
+            Kind::NetConnect => self.target == other.target,
+            Kind::Spawn => match (self.target.parse::<u32>(), other.target.parse::<u32>()) {
+                (Ok(mine), Ok(theirs)) => theirs <= mine,
+                _ => false,
+            },
+            Kind::Memory => match (self.target.parse::<u64>(), other.target.parse::<u64>()) {
+                (Ok(mine), Ok(theirs)) => theirs <= mine,
+                _ => false,
+            },
+            Kind::FsRead | Kind::FsWrite => path_covers(&self.target, &other.target),
+        }
+    }
+}
+
+/// Component-wise prefix test.
+///
+/// `/work` covers `/work/a` but not `/workshop`, and `/` covers everything.
+/// Comparing raw strings would let `/work` cover `/workshop`, which is a
+/// privilege escalation dressed up as a prefix.
+fn path_covers(parent: &str, child: &str) -> bool {
+    if parent == "/" {
+        return child.starts_with('/');
+    }
+    if !child.starts_with(parent) {
+        return false;
+    }
+    matches!(child.as_bytes().get(parent.len()), None | Some(b'/'))
+}
+
+/// Outcome of a derivation, kept so the caller can report what was dropped
+/// instead of silently narrowing.
+pub struct Derivation {
+    /// The derived child identity.
+    pub task: Arc<AgentTaskIdentity>,
+    /// How many entries the caller asked for.
+    pub requested: usize,
+    /// How many the parent covered and the child received.
+    pub granted: usize,
+    /// How many the parent did not cover and were discarded.
+    pub dropped: usize,
+}
+
+/// An agent task: identity, lineage, and the authority it may exercise.
+pub struct AgentTaskIdentity {
+    id: u64,
+    parent: Option<Arc<AgentTaskIdentity>>,
+    depth: u16,
+    /// The user on whose behalf this task runs, as a uid.
+    ///
+    /// Taken from the caller's credentials at creation, never from the spec: an
+    /// agent that could name its own initiator could name someone else's.
+    initiator: u32,
+    /// Which agent is carrying the task out, e.g. `codex@0.9`.
+    ///
+    /// A label, not an authority: it exists so the system can answer "which
+    /// agent did this" without trusting the agent's own logs.
+    agent: Option<Box<str>>,
+    /// `None` means unrestricted. Only the boot task is unrestricted; every
+    /// derived task carries an explicit set, so "no capabilities" and "all
+    /// capabilities" can never be confused.
+    ///
+    /// This is *authority* -- what the task may touch. Quantities live in
+    /// [`Self::budget`]; keeping them apart is what lets a task be granted the
+    /// right to spawn without also fixing how many, and the reverse.
+    grants: SpinNoIrq<Option<Vec<Capability>>>,
+    /// The namespace bundle this task was created in.
+    ///
+    /// Part of the task's identity, not a cache: `setns` into a namespace
+    /// outside this bundle would change *what the task is*, so it is refused.
+    /// `unshare` is not, because it creates fresh namespaces and so can only
+    /// narrow. `None` for an unrestricted task, and for a task derived outside
+    /// a user thread.
+    namespaces: SpinNoIrq<Option<NamespaceBinding>>,
+    /// Backing cgroup for the process limit, when the hierarchy is active.
+    ///
+    /// The pids controller counts live **and reserved** tasks, which is exactly
+    /// the check-then-create race the derived-usage check cannot close on its
+    /// own. When the hierarchy is unavailable this stays `None` and usage falls
+    /// back to counting the published process set.
+    cgroup: SpinNoIrq<Option<Arc<kcgroup::Cgroup>>>,
+    /// Quantities: how many processes may be alive at once, how much memory.
+    ///
+    /// `None` is the unrestricted system task.
+    budget: SpinNoIrq<Option<Budget>>,
+    state: AtomicU8,
+}
+
+/// The namespace bundle a task is bound to, plus the filesystem context that
+/// goes with it.
+///
+/// A fresh mount namespace needs an `fs_struct` re-rooted into it; keeping the
+/// two together is what makes "install this bundle" a single, atomic step at
+/// process creation rather than a follow-up the caller could skip.
+pub struct NamespaceBinding {
+    proxy: Arc<kns::NsProxy>,
+    fs: Option<fs_context::FsStruct>,
+}
+
+impl NamespaceBinding {
+    /// Builds a binding from a prepared bundle and its filesystem context.
+    pub fn new(proxy: Arc<kns::NsProxy>, fs: Option<fs_context::FsStruct>) -> Self {
+        Self { proxy, fs }
+    }
+
+    /// The bundle a process under this task must run in.
+    pub fn proxy(&self) -> &Arc<kns::NsProxy> {
+        &self.proxy
+    }
+
+    /// The filesystem context to install with it, when the bundle required one.
+    pub fn fs(&self) -> Option<&fs_context::FsStruct> {
+        self.fs.as_ref()
+    }
+}
+
+/// A task's resource allowance.
+///
+/// `spawn N` in a spec sets [`Self::limit`]; the field is a limit on
+/// **concurrently live** processes in this task's subtree, not a lifetime total.
+/// A build that runs and reaps a thousand short-lived children stays inside a
+/// limit of 8, which is what the resource model in the design document actually
+/// claims.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget {
+    /// Processes that may be alive at once across this task's subtree.
+    pub processes: u32,
+    /// Bytes of virtual memory the subtree may have mapped at once.
+    pub memory_bytes: u64,
+}
+
+const STATE_LIVE: u8 = 0;
+const STATE_REVOKED: u8 = 1;
+
+impl AgentTaskIdentity {
+    /// The unrestricted identity every process starts from.
+    ///
+    /// `id == 0` and no parent: this is the boot task, not an agent.
+    pub fn system() -> Arc<Self> {
+        Arc::new(Self {
+            id: 0,
+            parent: None,
+            depth: 0,
+            initiator: 0,
+            agent: None,
+            grants: SpinNoIrq::new(None),
+            namespaces: SpinNoIrq::new(None),
+            cgroup: SpinNoIrq::new(None),
+            budget: SpinNoIrq::new(None),
+            state: AtomicU8::new(STATE_LIVE),
+        })
+    }
+
+    /// Monotonic identity. `0` is the boot task.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The identity this one was derived from, if any.
+    pub fn parent(&self) -> Option<u64> {
+        self.parent.as_ref().map(|parent| parent.id)
+    }
+
+    /// Whether this task is `ancestor` or was derived from it.
+    ///
+    /// Ending a task reclaims its whole subtree: a child task's processes are
+    /// still work the parent authorised, and leaving them alive would mean
+    /// "end" stopped at the first fork.
+    pub fn is_within(&self, ancestor: &AgentTaskIdentity) -> bool {
+        let mut current = Some(self);
+        while let Some(task) = current {
+            if task.id == ancestor.id {
+                return true;
+            }
+            current = task.parent.as_deref();
+        }
+        false
+    }
+
+    /// Derivation depth; the boot task is `0`.
+    pub fn depth(&self) -> u16 {
+        self.depth
+    }
+
+    /// Whether this task carries no capability set at all.
+    pub fn is_unrestricted(&self) -> bool {
+        self.grants.lock().is_none()
+    }
+
+    /// Revokes the task: every later check refuses, whatever the grants say.
+    ///
+    /// This is the contract's answer to "take it back". It does **not** kill the
+    /// processes: ending them is a resource decision, and the runtime makes it
+    /// with `agent_task_kill` semantics it already owns. Revocation is about
+    /// authority only.
+    ///
+    /// # Errors
+    ///
+    /// Refuses to revoke the boot task: something has to remain able to run.
+    pub fn revoke(&self) -> KResult<()> {
+        if self.id == 0 {
+            return Err(KError::PermissionDenied);
+        }
+        self.state.store(STATE_REVOKED, Ordering::Release);
+        record(self, "revoke", 0, true);
+        Ok(())
+    }
+
+    /// Ends the task: revoke it, then kill what it created.
+    ///
+    /// "What it created" is every process whose budget paid for it
+    /// (`charged_task`), not every process that currently carries the identity.
+    /// The distinction is the difference between ending a task and ending the
+    /// process that asked for it: a process that merely *entered* this task
+    /// belongs to whoever created it, and survives.
+    ///
+    /// Returns how many processes the kill was delivered to. Delivery is
+    /// asynchronous -- SIGKILL takes effect when the target next returns to user
+    /// mode.
+    ///
+    /// # Errors
+    ///
+    /// Refuses to end the boot task.
+    pub fn end(&self) -> KResult<u64> {
+        use crate::AsThread;
+
+        self.revoke()?;
+        let mut targets = 0u64;
+        // Ownership for reclamation is the identity the process **runs under**,
+        // not the one that paid for it: `agent_fork` charges the parent but
+        // binds the child to the task, and it is the child that must die.
+        // Descendant tasks are included -- their processes are still work this
+        // task authorised.
+        for process in crate::lookup::published_processes() {
+            if !process.agent_task().is_within(self) {
+                continue;
+            }
+            targets += 1;
+            let signal = ksignal::SignalInfo::new_kernel(ksignal::Signo::SIGKILL);
+            for task in crate::scheduler::process_tasks(process.as_ref()) {
+                let _ = crate::process_signals::send_to_thread(
+                    None,
+                    task.as_thread().tid(),
+                    Some(signal.clone()),
+                );
+            }
+        }
+        record(self, "end", targets, true);
+        Ok(targets)
+    }
+
+    /// Whether the task has been revoked.
+    pub fn is_revoked(&self) -> bool {
+        self.state.load(Ordering::Acquire) == STATE_REVOKED
+    }
+
+    /// Number of held entries, or `None` when unrestricted.
+    ///
+    /// `None` and `Some(0)` are different states and must stay distinguishable:
+    /// the first means "no limit", the second means "nothing".
+    pub fn len(&self) -> Option<usize> {
+        self.grants.lock().as_ref().map(Vec::len)
+    }
+
+    /// Whether this task holds no entries at all.
+    ///
+    /// An unrestricted task is **not** empty, so this is `false` for it.
+    pub fn is_empty(&self) -> bool {
+        matches!(&*self.grants.lock(), Some(entries) if entries.is_empty())
+    }
+
+    /// Whether this task holds `capability`.
+    pub fn holds(&self, capability: &Capability) -> bool {
+        match &*self.grants.lock() {
+            None => true,
+            Some(grants) => grants.iter().any(|held| held.covers(capability)),
+        }
+    }
+
+    /// Whether `self` may act as `other`: the monotonicity check.
+    ///
+    /// A process may only ever install a task whose authority it already has.
+    /// This is the single place widening could happen, so it is the single
+    /// place that has to be right.
+    pub fn covers(&self, other: &Self) -> bool {
+        let mine = self.grants.lock();
+        let theirs = other.grants.lock();
+        match (&*mine, &*theirs) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(mine), Some(theirs)) => theirs
+                .iter()
+                .all(|wanted| mine.iter().any(|held| held.covers(wanted))),
+        }
+    }
+
+    /// Derives a child task from `self` by intersecting `spec` with what `self`
+    /// already holds.
+    ///
+    /// Entries the parent does not cover are **dropped, not rejected**: an
+    /// agent that asks for more than it may have still gets the part it may
+    /// have, and the drop is reported. Rejecting the whole request would make
+    /// over-asking fatal instead of merely futile, which pushes agents toward
+    /// asking for less than they need.
+    pub fn derive(self: &Arc<Self>, spec: &str) -> KResult<Derivation> {
+        self.derive_as(spec, self.initiator, self.agent.clone(), None)
+    }
+
+    /// Derives a child, stating who it runs for and which agent carries it out.
+    ///
+    /// The initiator is a parameter rather than a field read from `self` only
+    /// because the first restricted task is derived from the boot task, which
+    /// has no user. The syscall layer passes the caller's real uid from its
+    /// credentials -- an agent must not be able to name its own initiator.
+    /// Builds a child task, optionally binding it to `namespaces`.
+    ///
+    /// `namespaces` is a bundle the caller prepared (a fresh mount namespace,
+    /// for instance). When it is `None` the child inherits the caller's set.
+    pub fn derive_as(
+        self: &Arc<Self>,
+        spec: &str,
+        initiator: u32,
+        agent: Option<Box<str>>,
+        namespaces: Option<NamespaceBinding>,
+    ) -> KResult<Derivation> {
+        if self.is_revoked() {
+            return Err(KError::PermissionDenied);
+        }
+        if spec.len() > MAX_SPEC_LEN {
+            return Err(KError::InvalidInput);
+        }
+        let mut requested = parse_spec(spec)?;
+        let requested_len = requested.len();
+        // `spawn` is a quantity, so it is taken out *before* the coverage
+        // filter: the filter compares authorities, and a quantity that no
+        // longer lives in the grant set would be dropped as uncovered.
+        let had_spawn = requested.iter().any(|cap| cap.kind == Kind::Spawn);
+        let wanted_memory = requested
+            .iter()
+            .find(|cap| cap.kind == Kind::Memory)
+            .and_then(|cap| cap.target.parse::<u64>().ok())
+            .unwrap_or(0);
+        requested.retain(|cap| cap.kind != Kind::Memory);
+        let wanted = requested
+            .iter()
+            .find(|cap| cap.kind == Kind::Spawn)
+            .and_then(|cap| cap.target.parse::<u32>().ok())
+            .unwrap_or(0);
+        requested.retain(|cap| cap.kind != Kind::Spawn);
+        let parent = self.grants.lock();
+
+        let granted = match &*parent {
+            // Unrestricted parent: everything asked for is granted.
+            None => requested,
+            Some(held) => requested
+                .into_iter()
+                .filter(|wanted| held.iter().any(|mine| mine.covers(wanted)))
+                .collect::<Vec<_>>(),
+        };
+        if granted.len() > MAX_ENTRIES {
+            return Err(KError::NoMemory);
+        }
+        drop(parent);
+
+        // Its units are carved out of the parent's limit, so the subtree can
+        // never exceed what the root was given: a task holding `spawn 4` cannot
+        // hand `spawn 4` to every child it will ever create.
+        // Limits are quantities, not authorities: they are set on the child, not
+        // found in the grant set. A child may not ask for more than its parent
+        // has -- the parent's own limit still binds the whole subtree, so the
+        // requested value is clamped rather than carved away.
+        let parent_processes = self
+            .budget
+            .lock()
+            .as_ref()
+            .map_or(u32::MAX, |b| b.processes);
+        let parent_memory = self
+            .budget
+            .lock()
+            .as_ref()
+            .map_or(u64::MAX, |b| b.memory_bytes);
+        let granted_spawn = wanted.min(parent_processes);
+        let spawn_granted = had_spawn;
+        let granted_total = granted.len() + usize::from(spawn_granted);
+        let dropped = requested_len - granted_total;
+        let child_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        // Capture the bundle the caller is in. Everything the child may ever
+        // `setns` into is a member of this set; anything else would widen it.
+        // An explicit bundle wins; otherwise the child inherits the caller's.
+        let namespaces = namespaces.or_else(|| {
+            use ktask::current;
+
+            use crate::AsThread;
+            let task_ref = current();
+            task_ref
+                .try_as_thread()
+                .and_then(|thread| thread.process().nsproxy().ok())
+                .map(|proxy| NamespaceBinding { proxy, fs: None })
+        });
+        record(self, "derive", child_id, true);
+
+        Ok(Derivation {
+            task: Arc::new(Self {
+                id: child_id,
+                parent: Some(self.clone()),
+                depth: self.depth.saturating_add(1),
+                initiator,
+                agent,
+                grants: SpinNoIrq::new(Some(granted)),
+                namespaces: SpinNoIrq::new(namespaces),
+                cgroup: SpinNoIrq::new(bind_cgroup(child_id, granted_spawn)),
+                budget: SpinNoIrq::new(Some(Budget {
+                    processes: granted_spawn,
+                    memory_bytes: wanted_memory.min(parent_memory),
+                })),
+                state: AtomicU8::new(STATE_LIVE),
+            }),
+            requested: requested_len,
+            granted: granted_total,
+            dropped,
+        })
+    }
+
+    /// Whether this task may execute an image with the given content identity.
+    pub fn permits_exec(&self, image: &str) -> bool {
+        self.holds(&Capability {
+            kind: Kind::FsExec,
+            target: image.to_string(),
+            peer: None,
+            anchor: None,
+        })
+    }
+
+    /// Enforces [`Self::permits_exec`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `KError::PermissionDenied` when the image is not covered.
+    pub fn check_exec(&self, image: &str) -> KResult<()> {
+        if self.permits_exec(image) {
+            Ok(())
+        } else {
+            Err(KError::PermissionDenied)
+        }
+    }
+
+    /// Renders the task for `agent_task_status`.
+    pub fn describe(&self) -> String {
+        let grants = self.grants.lock();
+        let mut out = format!(
+            "id {}\nparent {}\ndepth {}\ninitiator {}\nagent {}\n",
+            self.id,
+            match self.parent() {
+                Some(parent) => format!("{parent}"),
+                None => "-".to_string(),
+            },
+            self.depth,
+            self.initiator,
+            self.agent.as_deref().unwrap_or("-"),
+        );
+        if self.is_revoked() {
+            out.push_str("revoked\n");
+        }
+        match &*grants {
+            None => out.push_str("grants unrestricted\n"),
+            Some(entries) => {
+                out.push_str(&format!("grants {}\n", entries.len()));
+                if let Some(remaining) = self.spawn_remaining() {
+                    out.push_str(&format!("spawn remaining {remaining}\n"));
+                }
+                if self.namespaces.lock().is_some() {
+                    out.push_str("namespaces bound\n");
+                }
+                // Which mechanism is actually enforcing the process limit. The
+                // fallback is weaker (it cannot see reservations), so it has to
+                // be visible rather than silently assumed.
+                out.push_str(if self.cgroup().is_some() {
+                    "pids limited by cgroup\n"
+                } else {
+                    "pids limited by counting\n"
+                });
+                for entry in entries {
+                    out.push_str(&format!("  {} {}\n", kind_name(entry.kind), entry.target));
+                }
+            }
+        }
+        out
+    }
+}
+
+fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::FsRead => "fs.read",
+        Kind::FsWrite => "fs.write",
+        Kind::FsExec => "fs.exec",
+        Kind::NetConnect => "net.connect",
+        Kind::Spawn => "spawn",
+        Kind::Memory => "mem",
+    }
+}
+
+/// Parses a capability specification.
+///
+/// Unknown kinds are an error rather than a silently ignored line: a typo in a
+/// policy file must not quietly grant nothing, because "granted nothing" and
+/// "granted what you meant" look identical from the outside.
+pub fn parse_spec(spec: &str) -> KResult<Vec<Capability>> {
+    let mut caps: Vec<Capability> = Vec::new();
+    for line in spec.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let kind = fields.next().ok_or(KError::InvalidInput)?;
+        let target = fields.next().ok_or(KError::InvalidInput)?;
+        if fields.next().is_some() {
+            return Err(KError::InvalidInput);
+        }
+        let kind = match kind {
+            "fs.read" => Kind::FsRead,
+            "fs.write" => Kind::FsWrite,
+            "fs.exec" => Kind::FsExec,
+            "net.connect" => Kind::NetConnect,
+            "spawn" => Kind::Spawn,
+            "mem" => Kind::Memory,
+            _ => return Err(KError::InvalidInput),
+        };
+        if matches!(kind, Kind::Spawn) && target.parse::<u32>().is_err() {
+            return Err(KError::InvalidInput);
+        }
+        if matches!(kind, Kind::Memory) && target.parse::<u64>().is_err() {
+            return Err(KError::InvalidInput);
+        }
+        // A `net.connect` target must be an address the kernel can verify. A
+        // hostname is rejected here rather than accepted and bound to nothing:
+        // silently granting zero is the worst of the three options, because the
+        // spec still *looks* granted while every connect fails.
+        if matches!(kind, Kind::NetConnect) && parse_peer(target).is_none() {
+            return Err(KError::InvalidInput);
+        }
+        // Only an already-identical entry is redundant; a narrower one is kept
+        // so the report can show what was actually asked for.
+        let candidate = Capability {
+            kind,
+            target: target.to_string(),
+            peer: None,
+            anchor: None,
+        };
+        if !caps.contains(&candidate) {
+            caps.push(candidate);
+        }
+        if caps.len() > MAX_ENTRIES {
+            return Err(KError::NoMemory);
+        }
+    }
+    Ok(caps)
+}
+
+/// File descriptor holding a task identity.
+///
+/// An fd rather than a raw id, for the same reasons pidfd beats a pid: the
+/// descriptor keeps the object alive, can be passed to a child, and cannot be
+/// confused with a number that has since been reused.
+pub struct AgentTaskFd {
+    task: Arc<AgentTaskIdentity>,
+}
+
+impl AgentTaskFd {
+    /// Wraps `task` in an anonymous-inode file.
+    ///
+    /// # Errors
+    ///
+    /// Forwards anonymous-inode file construction errors.
+    pub fn new_file(
+        task: Arc<AgentTaskIdentity>,
+        cred: Arc<kcred::Cred>,
+    ) -> KResult<Arc<kvfs::VfsFile>> {
+        anon_inodefs::AnonInodeFs::global().get_file(
+            "[agent_task]",
+            Arc::new(AgentTaskFops),
+            Arc::new(Self { task }),
+            kvfs::FMode::READ | kvfs::FMode::STREAM,
+            kvfs::OpenFlags::empty(),
+            cred,
+        )
+    }
+
+    /// Returns the task attached to an `agent_task` file.
+    ///
+    /// # Errors
+    ///
+    /// Returns `KError::BadFileDescriptor` when the file carries no task.
+    pub fn from_file(file: &kvfs::VfsFile) -> KResult<Arc<Self>> {
+        file.private_data_get::<Self>()
+            .ok_or(KError::BadFileDescriptor)
+    }
+
+    /// The identity held by this descriptor.
+    pub fn task(&self) -> &Arc<AgentTaskIdentity> {
+        &self.task
+    }
+}
+
+struct AgentTaskFops;
+
+impl kvfs::FileOperations for AgentTaskFops {
+    fn release(&self, _inode: &kvfs::VfsInode, _file: &kvfs::VfsFile) -> KResult<()> {
+        Ok(())
+    }
+}
+
+impl AgentTaskIdentity {
+    /// Charges one live process against this identity.
+    ///
+    /// # Errors
+    ///
+    /// `KError::WouldBlock` when the subtree is at its limit. Same answer Linux
+    /// gives a fork that hits `RLIMIT_NPROC`: the caller had the authority, it
+    /// has no capacity.
+    pub fn charge_spawn(&self) -> KResult<()> {
+        if self.is_revoked() {
+            return Err(KError::PermissionDenied);
+        }
+        let (live, _) = self.usage();
+        let mut current = Some(self);
+        while let Some(task) = current {
+            if let Some(limit) = *task.budget.lock()
+                && live.saturating_add(1) > limit.processes
+            {
+                return Err(KError::WouldBlock);
+            }
+            current = task.parent.as_deref();
+        }
+        Ok(())
+    }
+
+    /// What this task's subtree is using right now.
+    ///
+    /// Derived from the live process set every time it is asked. There is no
+    /// counter to drift: the previous design kept `live` and had to return the
+    /// unit on exit, on every failure path, and on every path a future change
+    /// might add. Counting is the price of not having that class of bug.
+    pub fn usage(&self) -> (u32, u64) {
+        // The pids controller is authoritative when it is available: it counts
+        // reservations too, so concurrent creations cannot both see room.
+        let from_cgroup = self
+            .cgroup
+            .lock()
+            .as_ref()
+            .and_then(|cgroup| cgroup.pids_current().ok())
+            .map(|count| count as u32);
+        let mut processes = 0u32;
+        let mut memory = 0u64;
+        for process in crate::lookup::published_processes() {
+            if !process.agent_task().is_within(self) {
+                continue;
+            }
+            // A zombie has no address space left; it is not using a slot.
+            let Some(bytes) = process.virtual_memory_size() else {
+                continue;
+            };
+            processes = processes.saturating_add(1);
+            memory = memory.saturating_add(bytes);
+        }
+        (from_cgroup.unwrap_or(processes), memory)
+    }
+
+    /// Remaining capacity: limit minus what is live and what was handed down.
+    pub fn spawn_remaining(&self) -> Option<u32> {
+        self.budget.lock().as_ref().map(|entry| {
+            let (live, _) = self.usage();
+            entry.processes.saturating_sub(live)
+        })
+    }
+
+    /// Bytes the subtree may still map.
+    pub fn memory_remaining(&self) -> Option<u64> {
+        self.budget.lock().as_ref().map(|entry| {
+            let (_, used) = self.usage();
+            entry.memory_bytes.saturating_sub(used)
+        })
+    }
+
+    /// The namespace bundle this task is bound to.
+    pub fn namespace_binding(&self) -> Option<Arc<kns::NsProxy>> {
+        self.namespaces.lock().as_ref().map(|b| b.proxy.clone())
+    }
+
+    /// The full binding, including the filesystem context a fresh mount
+    /// namespace needs.
+    pub fn take_namespace_binding(&self) -> Option<NamespaceBinding> {
+        self.namespaces.lock().as_ref().map(|b| NamespaceBinding {
+            proxy: b.proxy.clone(),
+            fs: b.fs.as_ref().map(|fs| fs.clone_for_process()),
+        })
+    }
+
+    /// The cgroup backing this task's process limit, if the hierarchy was active.
+    pub fn cgroup(&self) -> Option<Arc<kcgroup::Cgroup>> {
+        self.cgroup.lock().clone()
+    }
+
+    /// The user this task runs on behalf of.
+    pub fn initiator(&self) -> u32 {
+        self.initiator
+    }
+
+    /// Which agent is carrying the task out, if one was named.
+    pub fn agent(&self) -> Option<&str> {
+        self.agent.as_deref()
+    }
+}
+
+impl AgentTaskIdentity {
+    /// Resolves every `fs.read` / `fs.write` entry to the object it names.
+    ///
+    /// Called once, right after the task is derived, while the caller's
+    /// filesystem context is still the one the spec was written against.
+    ///
+    /// Resolution happens **outside** the grant lock: path lookup allocates and
+    /// may take filesystem locks, which must not happen with a `SpinNoIrq` held.
+    /// An entry that cannot be resolved keeps `anchor: None`, and an unbound
+    /// entry grants nothing.
+    pub fn bind_anchors(&self) {
+        let pending: Vec<(usize, String)> = {
+            let grants = self.grants.lock();
+            let Some(list) = grants.as_ref() else {
+                return;
+            };
+            list.iter()
+                .enumerate()
+                .filter(|(_, cap)| {
+                    matches!(cap.kind, Kind::FsRead | Kind::FsWrite | Kind::NetConnect)
+                })
+                .map(|(index, cap)| (index, cap.target.clone()))
+                .collect()
+        };
+        let resolved: Vec<ResolvedTarget> = pending
+            .into_iter()
+            .map(|(index, target)| {
+                let is_net = !target.contains('/');
+                (
+                    index,
+                    resolve_anchor(&target),
+                    is_net.then(|| parse_peer(&target)).flatten(),
+                )
+            })
+            .collect();
+        let mut grants = self.grants.lock();
+        if let Some(list) = grants.as_mut() {
+            for (index, anchor, peer) in resolved {
+                if let Some(cap) = list.get_mut(index) {
+                    match cap.kind {
+                        Kind::FsRead | Kind::FsWrite => cap.anchor = anchor,
+                        Kind::NetConnect => cap.peer = peer,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether a connection to `peer` is granted.
+    ///
+    /// Exact address match: a grant is one endpoint, not a subnet and not a
+    /// port range. Anything coarser would need a constraint language, which the
+    /// capability shape deliberately does not have yet.
+    pub fn permits_connect(&self, peer: (IpAddr, u16)) -> bool {
+        let grants = self.grants.lock();
+        let Some(list) = grants.as_ref() else {
+            return true;
+        };
+        list.iter()
+            .any(|cap| cap.kind == Kind::NetConnect && cap.peer == Some(peer))
+    }
+
+    /// Whether `access` to the object at `path` is granted.
+    ///
+    /// Every requested access kind must be covered by its own entry: holding
+    /// `fs.read /work` does not let a task open `/work` for writing, even though
+    /// the object is the same.
+    pub fn permits_open(&self, path: &VfsPath, access: OpenAccess) -> bool {
+        let anchored: Vec<(Kind, Anchor)> = {
+            let grants = self.grants.lock();
+            let Some(list) = grants.as_ref() else {
+                return true;
+            };
+            list.iter()
+                .filter_map(|cap| cap.anchor.clone().map(|anchor| (cap.kind, anchor)))
+                .collect()
+        };
+        let required = [
+            (Kind::FsRead, OpenAccess::READ),
+            (Kind::FsWrite, OpenAccess::WRITE),
+        ];
+        for (kind, bit) in required {
+            if !access.contains(bit) {
+                continue;
+            }
+            if !anchored
+                .iter()
+                .any(|(held, anchor)| *held == kind && anchor.permits(path))
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Enforces [`AgentTaskIdentity::permits_open`] for every user open.
+struct AgentTaskOpenPolicy;
+
+impl OpenAccessPolicy for AgentTaskOpenPolicy {
+    fn check_open(&self, path: &VfsPath, access: OpenAccess) -> KResult<()> {
+        use ktask::current;
+
+        use crate::AsThread;
+
+        let task_ref = current();
+        let Some(thread) = task_ref.try_as_thread() else {
+            // A kernel task has no agent identity; every user open that reaches
+            // here on its behalf was already authorised by the syscall layer.
+            return Ok(());
+        };
+        let task = thread.process().agent_task();
+        if task.is_revoked() {
+            record(&task, "open", path.dentry().inode(), false);
+            return Err(KError::PermissionDenied);
+        }
+        if task.is_unrestricted() || task.permits_open(path, access) {
+            Ok(())
+        } else {
+            record(&task, "open", path.dentry().inode(), false);
+            Err(KError::PermissionDenied)
+        }
+    }
+}
+
+/// Installs the open policy once, at boot.
+#[macros::register_init]
+fn install_agent_task_open_policy() {
+    let _ = kvfs::register_open_access_policy(Some(Arc::new(AgentTaskOpenPolicy)));
+}
+
+unittest::path_mod_test!(agent_task_tests, "../ut-tests/agent_task.rs");
+
+/// Enforces `net.connect` for the calling task against a resolved peer.
+///
+/// # Errors
+///
+/// `KError::PermissionDenied` when the current task is restricted and holds no
+/// entry for this exact address.
+pub fn check_connect(peer: (IpAddr, u16)) -> KResult<()> {
+    use ktask::current;
+
+    use crate::AsThread;
+
+    let task_ref = current();
+    let Some(thread) = task_ref.try_as_thread() else {
+        return Ok(());
+    };
+    let task = thread.process().agent_task();
+    if task.is_revoked() {
+        record(&task, "connect", pack_peer(peer), false);
+        return Err(KError::PermissionDenied);
+    }
+    if task.is_unrestricted() || task.permits_connect(peer) {
+        Ok(())
+    } else {
+        record(&task, "connect", pack_peer(peer), false);
+        Err(KError::PermissionDenied)
+    }
+}
+
+/// Enforces namespace containment for `setns`.
+///
+/// A restricted task may only join namespaces that are members of the bundle it
+/// was created in. Joining anything else would change what the task *is*, not
+/// just what it can see -- and `ns` is the escape hatch that turns every other
+/// check into a suggestion, because the process would come back seeing a
+/// different `/`, a different network, a different set of processes.
+///
+/// `unshare` is deliberately not gated: it creates fresh namespaces, which can
+/// only narrow.
+///
+/// # Errors
+///
+/// `KError::PermissionDenied` when the target is outside the recorded bundle.
+pub fn check_setns(process: &crate::Process, target: &kns::NsFd) -> KResult<()> {
+    let task = process.agent_task();
+    if task.is_revoked() {
+        record(&task, "setns", 0, false);
+        return Err(KError::PermissionDenied);
+    }
+    if task.is_unrestricted() {
+        return Ok(());
+    }
+    match task.namespace_binding() {
+        Some(bundle) if bundle.contains(target) => Ok(()),
+        _ => {
+            record(&task, "setns", 0, false);
+            Err(KError::PermissionDenied)
+        }
+    }
+}
+
+/// Packs a peer address into the ring's single `u64` target slot.
+///
+/// IPv4 keeps all four octets and the port; IPv6 keeps its first 32 bits. The
+/// ring is for "what was refused, for whom", not for replaying bytes.
+fn pack_peer((ip, port): (IpAddr, u16)) -> u64 {
+    match ip {
+        IpAddr::V4(v4) => (u64::from(u32::from(v4)) << 16) | u64::from(port),
+        IpAddr::V6(v6) => {
+            let head = u32::from_be_bytes(v6.octets()[..4].try_into().unwrap_or([0; 4]));
+            (u64::from(head) << 32) | u64::from(port)
+        }
+    }
+}
+
+/// Enforces the task's memory limit before a mapping is created.
+///
+/// Checked against what the subtree has mapped **right now**, for the same
+/// reason the process limit is: a counter that has to be decremented on every
+/// unmapping, failure and exit path drifts, and a drifted limit is worse than no
+/// limit because it looks enforced.
+///
+/// # Errors
+///
+/// `KError::NoMemory` when the mapping would exceed a limit on the task's
+/// ancestor chain -- the same answer Linux gives `RLIMIT_AS`.
+pub fn check_memory(process: &crate::Process, additional: u64) -> KResult<()> {
+    let task = process.agent_task();
+    if task.is_unrestricted() {
+        return Ok(());
+    }
+    if task.is_revoked() {
+        record(&task, "map", additional, false);
+        return Err(KError::PermissionDenied);
+    }
+    let (_, used) = task.usage();
+    let wanted = used.saturating_add(additional);
+    let mut current = Some(task.as_ref());
+    while let Some(entry) = current {
+        if let Some(limit) = *entry.budget.lock()
+            && wanted > limit.memory_bytes
+        {
+            record(&task, "map", additional, false);
+            return Err(KError::NoMemory);
+        }
+        current = entry.parent.as_deref();
+    }
+    Ok(())
+}
+
+/// Creates the cgroup that will enforce `limit` for the child task.
+///
+/// Best effort by design: a guest without an active pids controller still gets a
+/// working contract, one check weaker. Failing the whole derivation because the
+/// hierarchy is missing would make the mechanism depend on a mount that belongs
+/// to the container layer, not to the task model.
+fn bind_cgroup(child_id: u64, limit: u32) -> Option<Arc<kcgroup::Cgroup>> {
+    use ktask::current;
+
+    use crate::AsThread;
+
+    if limit == 0 {
+        return None;
+    }
+    let parent = current().try_as_thread()?.cgroup()?;
+    let node = parent
+        .create_child(&format!("agent-task-{child_id}"))
+        .ok()?;
+    node.set_pids_max(Some(limit as usize)).ok()?;
+    Some(node)
+}

@@ -110,6 +110,11 @@ pub(crate) struct CloneRequest {
     tls: usize,
     pidfd: usize,
     reject_exit_signal_with_shared_parent: bool,
+    /// Identity the child is born with, for `agent_fork`.
+    ///
+    /// `None` on every Linux path: those children inherit their parent's
+    /// identity, as they must, because Linux has no way to say otherwise.
+    agent_task: Option<alloc::sync::Arc<kprocess::AgentTaskIdentity>>,
 }
 
 impl CloneRequest {
@@ -124,6 +129,7 @@ impl CloneRequest {
             tls: 0,
             pidfd: 0,
             reject_exit_signal_with_shared_parent: false,
+            agent_task: None,
         }
     }
 
@@ -133,6 +139,15 @@ impl CloneRequest {
 
     pub(crate) fn set_flags(&mut self, flags: CloneFlags) -> &mut Self {
         self.flags = flags;
+        self
+    }
+
+    /// Binds the child to `task` at creation instead of at a later `enter`.
+    pub(crate) fn set_agent_task(
+        &mut self,
+        task: alloc::sync::Arc<kprocess::AgentTaskIdentity>,
+    ) -> &mut Self {
+        self.agent_task = Some(task);
         self
     }
 
@@ -314,35 +329,38 @@ impl CloneRequest {
             current_thread
                 .prepare_thread_clone_with_files(self.flags.contains(CloneFlags::FILES))?
         } else {
-            current_thread.prepare_process_fork(ProcessForkConfig {
-                parent: if self.flags.contains(CloneFlags::PARENT) {
-                    ForkParent::CallerParent
-                } else {
-                    ForkParent::Caller
+            current_thread.prepare_process_fork_with(
+                ProcessForkConfig {
+                    parent: if self.flags.contains(CloneFlags::PARENT) {
+                        ForkParent::CallerParent
+                    } else {
+                        ForkParent::Caller
+                    },
+                    address_space: if self.flags.contains(CloneFlags::VM) {
+                        ForkAddressSpace::Shared
+                    } else {
+                        ForkAddressSpace::Private
+                    },
+                    fs: if self.flags.contains(CloneFlags::FS) {
+                        ForkFs::Shared
+                    } else {
+                        ForkFs::Private
+                    },
+                    signal_actions: if self.flags.contains(CloneFlags::SIGHAND) {
+                        ForkSignalActions::Shared
+                    } else {
+                        ForkSignalActions::Private
+                    },
+                    fd_table: if self.flags.contains(CloneFlags::FILES) {
+                        ForkFdTable::Shared
+                    } else {
+                        ForkFdTable::Private
+                    },
+                    namespace_flags,
+                    exit_signal,
                 },
-                address_space: if self.flags.contains(CloneFlags::VM) {
-                    ForkAddressSpace::Shared
-                } else {
-                    ForkAddressSpace::Private
-                },
-                fs: if self.flags.contains(CloneFlags::FS) {
-                    ForkFs::Shared
-                } else {
-                    ForkFs::Private
-                },
-                signal_actions: if self.flags.contains(CloneFlags::SIGHAND) {
-                    ForkSignalActions::Shared
-                } else {
-                    ForkSignalActions::Private
-                },
-                fd_table: if self.flags.contains(CloneFlags::FILES) {
-                    ForkFdTable::Shared
-                } else {
-                    ForkFdTable::Private
-                },
-                namespace_flags,
-                exit_signal,
-            })?
+                self.agent_task,
+            )?
         };
         let tid = prepared.tid();
         let child_process = prepared.process().clone();

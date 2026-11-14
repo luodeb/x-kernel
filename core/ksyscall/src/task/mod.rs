@@ -11,7 +11,7 @@
 //! - Thread management (thread creation, scheduling, etc.)
 //! - Job control and process groups (setpgid, getpgrp, etc.)
 
-mod clone;
+pub(crate) mod clone;
 mod clone3;
 mod cpu_time;
 mod credentials;

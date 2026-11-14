@@ -510,6 +510,10 @@ pub fn sys_mmap(
     // --- Resolve the mapping address ---
     let (hint, mut length, page_size) = request.resolved_range()?;
 
+    // Enforced before anything is mapped: the decision and the mapping refer to
+    // the same length, so a caller cannot pass a small one and map a large one.
+    kprocess::agent_task::check_memory(&process, length as u64)?;
+
     let aspace_ref = process.address_space()?;
     aspace_ref.with_mapping_owner(|mut mapping| {
         let start = mapping.aspace_mut().mmap_resolve_addr(

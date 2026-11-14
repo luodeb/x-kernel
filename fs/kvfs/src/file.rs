@@ -678,6 +678,10 @@ impl VfsFileBuilder {
     }
 
     pub(crate) fn vfs_open(mut self, path: Path) -> VfsResult<Arc<VfsFile>> {
+        // The policy sees the resolved path, in the same call that binds the
+        // descriptor to it. There is no second resolution between the decision
+        // and the object it applies to.
+        crate::access_policy::check_builder_open(&self, &path)?;
         self.bind_location(FileLocation::from_path(path));
         self.do_dentry_open()
     }

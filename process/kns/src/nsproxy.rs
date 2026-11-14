@@ -471,6 +471,22 @@ impl NsProxy {
     /// only the namespace reference would create pseudo-isolation. A `Net`
     /// slot swaps in the target `NetNamespace`; the syscall path materializes
     /// its protocol stack via `knet::netns::ensure_stack`.
+    /// Whether `target` is one of the namespace objects in this bundle.
+    ///
+    /// Identity is by object, not by name or number: joining "the net
+    /// namespace" only means joining *this* one.
+    pub fn contains(&self, target: &NsFd) -> bool {
+        match target {
+            NsFd::Mnt(ns) => Arc::ptr_eq(&self.mnt_ns, ns),
+            NsFd::Uts(ns) => Arc::ptr_eq(&self.uts_ns, ns),
+            NsFd::Ipc(ns) => Arc::ptr_eq(&self.ipc_ns, ns),
+            NsFd::Pid(ns) => Arc::ptr_eq(&self.pid_ns_for_children, ns),
+            NsFd::Net(ns) => Arc::ptr_eq(&self.net_ns, ns),
+            NsFd::Cgroup(ns) => Arc::ptr_eq(&self.cgroup_ns, ns),
+            NsFd::User(_) => false,
+        }
+    }
+
     pub fn with_namespace(&self, replacement: &NsFd) -> Result<Arc<Self>, UnshareError> {
         if matches!(replacement, NsFd::User(_) | NsFd::Cgroup(_)) {
             return Err(UnshareError::Unsupported);

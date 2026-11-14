@@ -84,6 +84,13 @@ fn sys_riscv_flush_icache(flags: usize) -> KResult<isize> {
               syscall number, arms share no state"
 )]
 pub fn handle_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
+    // X-Kernel private syscalls are not in the Linux table, so they are
+    // dispatched ahead of the `Sysno` lookup. That dispatcher evaluates seccomp
+    // itself; ordinary unknown numbers keep reporting `ENOSYS` before seccomp.
+    if let Some(action) = crate::private_syscall::dispatch(uctx) {
+        return action;
+    }
+
     let Some(sysno) = Sysno::new(uctx.sysno()) else {
         warn!("Invalid syscall number: {}", uctx.sysno());
         uctx.set_retval(-LinuxError::ENOSYS.into_raw() as _);
@@ -978,7 +985,7 @@ pub fn handle_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
 /// Returns `Some(action)` when seccomp decided the syscall must not be
 /// dispatched normally: an errno was forced, or the process/thread was
 /// killed. Returns `None` when the syscall is allowed to proceed.
-fn evaluate_seccomp(uctx: &mut UserContext) -> Option<UserThreadRuntimeAction> {
+pub(crate) fn evaluate_seccomp(uctx: &mut UserContext) -> Option<UserThreadRuntimeAction> {
     use kseccomp::Decision;
 
     // Borrow the current thread instead of cloning a task handle. The disabled

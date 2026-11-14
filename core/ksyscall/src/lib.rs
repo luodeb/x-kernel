@@ -27,6 +27,7 @@ mod dispatch;
 mod io_mpx;
 mod ipc;
 mod notify;
+mod private_syscall;
 mod sync;
 mod sys;
 mod task;

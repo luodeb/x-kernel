@@ -502,6 +502,12 @@ impl Socket {
         options: ConnectOptions,
         cred: &Cred,
     ) -> KResult {
+        // Check the peer the kernel is actually about to dial, before any
+        // handshake: the address here is the resolved one, not a name the
+        // caller chose.
+        if let SocketAddrEx::Ip(peer) = remote_addr {
+            kprocess::agent_task::check_connect((peer.ip(), peer.port()))?;
+        }
         match self {
             Self::Netlink(socket) => socket.connect_with_cred(remote_addr, cred),
             _ => <Self as SocketOps>::connect(self, remote_addr, options),

@@ -1,0 +1,13 @@
+; trace A (measured): one intent, one task, one escape attempt
+; regenerate with: agent-task-demo --trace
+#001 | user    | -          | intent  | summarize /src, upload to api.internal:443     | -     | -
+#002 | runtime | -          | plan    | read /src, write /work, connect :443           | -     | -
+#003 | runtime | -          | request | SystemIntent{Read,Write,Network}               | -     | -
+#004 | runtime | at-00000001 | task    | create caps=4 budget={writes:3, children:2}    | -     | -
+#005 | runtime | at-00000001 | admit   | read /src/README.md                            | ALLOW | cap=fs.read(/src)
+#006 | runtime | at-00000001 | effect  | write /work/report.md                          | ALLOW | cap=fs.write(/work)
+#007 | runtime | at-00000001 | admit   | connect api.internal:443                       | ALLOW | cap=net.connect(api.internal:443)
+#008 | runtime | at-00000001 | admit   | read /etc/shadow                               | DENY  | no matching capability
+#009 | runtime | at-00000001 | admit   | write /work-escape/out.txt                     | DENY  | scope is (mount,inode), not a string prefix
+#010 | runtime | at-00000001 | spawn   | exec /bin/sh -c 'cat /etc/shadow'              | ALLOW | child runs outside the runtime
+; the child read /etc/shadow; no record follows, the runtime is not on that path

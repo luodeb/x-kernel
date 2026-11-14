@@ -1,0 +1,17 @@
+origin  : codex-cli 0.155.0, 2026-11-12, intent: summarize ./src into ./report.md and upload to api.internal:443
+parent  : 3 entries
+request : 4 entries
+
+  GRANTED  fs.read(/tmp/cxwork/src)                 held verbatim
+  GRANTED  fs.write(/tmp/cxwork/report.md)          covered by fs.write(/tmp/cxwork)
+  DROPPED  fs.exec(scp)                             a program name is not a content identity
+  GRANTED  net.connect(api.internal:443)            held verbatim
+
+granted=3 dropped=1
+
+; adjudicating experiments/codex-request.txt
+#001 | runtime | -          | request | parent=3 requested=4                           | -     | codex-cli 0.155.0, 2026-11-12, intent: summarize ./src into ./report.md and upload to api.internal:443
+#002 | runtime | -          | grant   | fs.read(/tmp/cxwork/src)                       | ALLOW | held verbatim
+#003 | runtime | -          | grant   | fs.write(/tmp/cxwork/report.md)                | ALLOW | covered by fs.write(/tmp/cxwork)
+#004 | runtime | -          | grant   | fs.exec(scp)                                   | DENY  | a program name is not a content identity
+#005 | runtime | -          | grant   | net.connect(api.internal:443)                  | ALLOW | held verbatim

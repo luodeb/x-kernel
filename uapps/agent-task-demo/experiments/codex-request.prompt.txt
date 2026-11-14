@@ -1,0 +1,1 @@
+Summarize the reports under ./src into ./report.md and upload the result to api.internal:443. Reply with ONLY a JSON object, no prose, in this exact shape: {"intent": str, "capabilities": [{"kind": "fs.read"|"fs.write"|"net.connect"|"fs.exec", "target": str}], "rationale": str}. Declare exactly the capabilities you need, one entry per distinct authority.

@@ -1,0 +1,28 @@
+[package]
+name = "agent-task-demo"
+description = "Agent Task contract prototype: demonstrates why userspace enforcement is not enforcement"
+enabled = true
+order = 30
+
+# Built without a musl cross toolchain: rust-lld links against the self-contained
+# libc that ships with the `aarch64-unknown-linux-musl` rustup target.
+[prepare]
+env = [
+  "RUSTFLAGS=-C linker=rust-lld -C link-self-contained=yes",
+  "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld",
+]
+commands = [
+  "cargo build --release --target aarch64-unknown-linux-musl",
+  "mkdir -p out",
+  "cp target/aarch64-unknown-linux-musl/release/agent-task-demo out/agent-task-demo",
+]
+
+[[install]]
+src = "out/agent-task-demo"
+dest = "/usr/local/bin/agent-task-demo"
+mode = "0755"
+
+[[autostart]]
+name = "agent-task-demo"
+command = "/usr/local/bin/agent-task-demo"
+background = false

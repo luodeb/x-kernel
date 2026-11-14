@@ -12,6 +12,7 @@
 
 extern crate alloc;
 
+mod access_policy;
 mod address_space;
 mod fiemap;
 mod file;
@@ -44,6 +45,9 @@ mod type_map;
 mod types;
 mod xattr;
 
+pub use access_policy::{
+    OpenAccess, OpenAccessPolicy, check_open_access, register_open_access_policy,
+};
 pub use address_space::{
     AddressSpace, AddressSpaceOperations, AddressSpaceViewGuard, ReadaheadControl,
     WriteBeginRequest, WriteEndRequest, WritebackControl, WritebackErrors, WritebackSyncMode,

@@ -434,6 +434,24 @@ impl ProcessRuntime {
     /// stack) must not run under the process namespace lock — every other
     /// thread resolving `nsproxy()` would block behind it. `exit_namespaces`
     /// releases its bundle the same way.
+    /// Installs a task's namespace bundle into this runtime.
+    ///
+    /// The filesystem context is replaced when the bundle carries one: a fresh
+    /// mount namespace has its own mount objects, so a root or cwd still
+    /// pointing into the parent's tree would name a mount this runtime is not
+    /// in.
+    pub(crate) fn install_namespace_binding(
+        &self,
+        nsproxy: &Arc<NsProxy>,
+        fs: Option<&fs_context::FsStruct>,
+    ) -> KResult<()> {
+        self.set_nsproxy(nsproxy.clone());
+        if let Some(fs) = fs {
+            self.set_fs_context(Arc::new(ksync::Mutex::new(fs.clone_for_process())));
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_nsproxy(&self, nsproxy: Arc<NsProxy>) {
         let previous = self.nsproxy.write().replace(nsproxy);
         drop(previous);
@@ -607,8 +625,25 @@ impl Drop for ProcessRuntime {
 pub(crate) fn fork_process_runtime<R>(
     parent: &Arc<ProcessRuntime>,
     config: ProcessForkConfig,
+    agent_task: Option<Arc<crate::agent_task::AgentTaskIdentity>>,
     finish_thread: impl FnOnce(Arc<ProcessRuntime>, Arc<kidentity::PidHandle>) -> KResult<R>,
 ) -> KResult<R> {
+    // Charge the quota before anything is created. A restricted identity has a
+    // finite number of creations; the caller that runs out gets the same answer
+    // Linux gives `RLIMIT_NPROC` (EAGAIN), not a permission error -- it had the
+    // authority, it ran out of budget.
+    //
+    // The guard returns the unit on every error path below. Without it a failed
+    // fork would permanently shrink the budget, which is a denial of service
+    // that the caller cannot even observe.
+    let charge_task = parent.process().agent_task();
+    // A restricted task's limit is checked against what its subtree is using
+    // right now -- no counter to keep in step, so a failed fork cannot shrink a
+    // sibling's headroom and an exit cannot fail to give a unit back.
+    if let Err(err) = charge_task.charge_spawn() {
+        crate::agent_task::record(&charge_task, "fork", 0, false);
+        return Err(err);
+    }
     let fs_namespaces = prepare_fork_fs_and_namespaces(parent, &config)?;
     // Children take their numbers in the parent's `pid_ns_for_children` —
     // the namespace `setns(CLONE_NEWPID)` retargets and a plain fork
@@ -630,6 +665,14 @@ pub(crate) fn fork_process_runtime<R>(
         config.parent,
         config.exit_signal,
     )?;
+    // Bind the child's task identity here, before the process is published and
+    // before any thread can run on it. This is the whole point of `agent_fork`:
+    // with a userspace `fork` + `enter` sequence there is an instant in which
+    // the child holds the parent's full authority and has simply not dropped it
+    // yet. Here that instant does not exist.
+    if let Some(task) = &agent_task {
+        process.bind_agent_task(task.clone());
+    }
     // Linux `copy_process()`: the process that receives number 1 in its
     // namespace becomes that namespace's child reaper (`is_child_reaper()` in
     // `kernel/fork.c`) — the fallback adoption target of `find_child_reaper`.
@@ -651,6 +694,30 @@ pub(crate) fn fork_process_runtime<R>(
         address_space,
         signal_manager,
     )?;
+    // A task derived with its own namespace bundle hands it to the process it
+    // creates. Installing it here -- before the first thread can run -- is what
+    // makes "this subtask sees its own mount namespace" a property of the
+    // fork, not a step the runtime could forget.
+    if let Some(binding) = agent_task
+        .as_ref()
+        .and_then(|task| task.take_namespace_binding())
+    {
+        let parent_bundle = parent.nsproxy().ok_or(KError::NoSuchProcess)?;
+        if !Arc::ptr_eq(binding.proxy(), &parent_bundle) {
+            process_runtime.install_namespace_binding(binding.proxy(), binding.fs())?;
+        }
+    }
+
+    // Move the child into the task's cgroup, where the pids controller enforces
+    // the limit -- including reservations, which is what makes it authoritative
+    // rather than advisory. A plain fork inherits the parent's cgroup, which is
+    // already the task's, so this only does work for a differently-bound task.
+    if let Some(task) = &agent_task
+        && let Some(cgroup) = task.cgroup()
+    {
+        crate::scheduler::migrate_process_cgroup(attached_process.process(), &cgroup)?;
+    }
+
     let prepared = finish_thread(process_runtime, leader_task_number)?;
     attached_process.commit();
     Ok(prepared)

@@ -34,8 +34,8 @@ use thread_membership::{ThreadGroupExitState, ThreadMembership};
 use tree::{ChildRelationSlot, GroupMembership, ParentRelation};
 
 use crate::{
-    AsThread, Pid, ProcessGroup, ProcessRuntime, Session, lifecycle::ProcessLifecycleState,
-    process_domain, publication::PublishedProcessSlot,
+    AsThread, Pid, ProcessGroup, ProcessRuntime, Session, agent_task::AgentTaskIdentity,
+    lifecycle::ProcessLifecycleState, process_domain, publication::PublishedProcessSlot,
 };
 
 /// Sentinel stored in [`Process::visible_parent`] when the parent has no PID
@@ -103,9 +103,59 @@ pub struct Process {
     /// Published PID slot, retained so exit/reap can retire visibility without
     /// taking the publication table lock inside `process_domain`.
     pid_publication_slot: SpinNoIrq<Option<Weak<PublishedProcessSlot>>>,
+    /// Agent task identity.
+    ///
+    /// **Never `None`.** A process without a task identity would be a process
+    /// that escaped the contract merely by existing, and every fork path would
+    /// have to remember to derive one. Making the field non-optional turns both
+    /// mistakes into compile errors instead of code-review obligations.
+    agent_task: SpinNoIrq<Arc<AgentTaskIdentity>>,
 }
 
 impl Process {
+    /// Returns the agent task identity this process runs under.
+    pub fn agent_task(&self) -> Arc<AgentTaskIdentity> {
+        self.agent_task.lock().clone()
+    }
+
+    /// Binds `task` at process creation, without a coverage check.
+    ///
+    /// Only the fork path may call this, and only after the caller has already
+    /// proved coverage against **its own** identity: the child does not exist
+    /// yet, so there is no child identity to check, and the check has to happen
+    /// before the process is attached to the tree -- failing after attachment
+    /// would leak a half-built child.
+    pub(crate) fn bind_agent_task(&self, task: Arc<AgentTaskIdentity>) {
+        *self.agent_task.lock() = task;
+    }
+
+    /// Installs a narrower agent task identity on this process.
+    ///
+    /// This is the one place authority could widen, so it is the one place that
+    /// checks. A process may install any identity its current one covers, and
+    /// nothing else -- including identities it created itself, since creation
+    /// already narrowed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `KError::PermissionDenied` when `task` grants anything the
+    /// current identity does not already cover.
+    pub fn install_agent_task(&self, task: Arc<AgentTaskIdentity>) -> kerrno::KResult<()> {
+        let current = self.agent_task.lock();
+        if !current.covers(&task) {
+            return Err(kerrno::KError::PermissionDenied);
+        }
+        drop(current);
+        // Moving under the task means moving into its cgroup as well: the task's
+        // process limit is enforced there, and a member that stayed behind would
+        // make the count and the authority disagree.
+        if let Some(cgroup) = task.cgroup() {
+            crate::scheduler::migrate_process_cgroup(self, &cgroup)?;
+        }
+        *self.agent_task.lock() = task;
+        Ok(())
+    }
+
     /// The [`Process`] ID.
     ///
     /// Returns the root/global PID number from the leader task-number handle.
@@ -430,6 +480,14 @@ impl Process {
             group_membership,
             runtime_ref: SpinNoIrq::new(None),
             pid_publication_slot: SpinNoIrq::new(None),
+            // A child inherits its parent's authority verbatim; narrowing is a
+            // separate, explicit step (`agent_task_create` + `agent_task_enter`).
+            // The boot task has no parent and starts unrestricted.
+            agent_task: SpinNoIrq::new(
+                parent
+                    .as_ref()
+                    .map_or_else(AgentTaskIdentity::system, |parent| parent.agent_task()),
+            ),
         })
     }
 

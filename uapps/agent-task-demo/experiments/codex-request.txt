@@ -1,0 +1,15 @@
+# origin: codex-cli 0.155.0, 2026-11-12, intent: summarize ./src into ./report.md and upload to api.internal:443
+# The [requested] section is verbatim from codex-request.reply.json, with relative
+# targets resolved to absolute paths first: a broker must resolve before it can
+# adjudicate, and "./src" is not a scope, it is a string whose meaning depends on
+# where the process stands.
+[parent]
+fs.read     /tmp/cxwork/src
+fs.write    /tmp/cxwork
+net.connect api.internal:443
+
+[requested]
+fs.read     /tmp/cxwork/src
+fs.write    /tmp/cxwork/report.md
+net.connect api.internal:443
+fs.exec     scp
