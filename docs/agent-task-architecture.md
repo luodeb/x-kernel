@@ -1268,9 +1268,12 @@ ELF，无需 C 交叉工具链。
 
 ### Phase 3：事务边界
 
-- 依赖 overlay 语义（当前仓库**没有 overlayfs**）；
-- overlay 落地前，事务只能在用户态用"暂存目录 + rename"近似，且必须**明确
-  声明这不是内核事务**，不可宣称可撤销。
+已开始，当前交付的是 eager memfs 暂存后端，而不是 overlayfs：
+
+- `fs/transaction` 提供事务对象、状态机和后端契约；
+- `fs/overlay` 提供 base/current 双 memfs 快照、逐文件发布和冲突检查回滚；
+- 私有 ABI 253–255 提供 create/read/ctl，txn fd 绑定 controller task id；
+- 这仍不是跨读者原子、崩溃持久的事务。copy-up 和 ext4/JBD2 后端尚未完成。
 
 ---
 
@@ -1300,8 +1303,8 @@ ELF，无需 C 交叉工具链。
 
 第三幕是全篇的验收核心：它通过，机制成立；它失败，其他都不用谈。
 
-> 事务回滚（第四幕）**不列入 Phase 1 演示**。仓库没有 overlayfs，
-> 任何"回滚"展示都必须先说明它发生在哪一层，否则会误导观众。
+> 事务回滚（第四幕）属于 Phase 3。当前演示使用 eager memfs 暂存，不是 overlayfs；
+> 任何"回滚"展示都必须说明这一层及逐文件恢复边界，不能暗示持久原子事务。
 
 
 ### 15.4 trace 收敛判据
@@ -1431,7 +1434,7 @@ namespace。因此我们写了一个**尽力而为**的 supervisor（`seccomp us
 | §5.3 Capability-based Execution | §5.2、§8 | 内核 |
 | §5.4 Typed System Intent | 不入内核 | 用户态 broker |
 | §5.5 Resource Governance | §5.3、§9 | 内核计量 + 用户态配额 |
-| §5.6 Transaction & Undo | Phase 3，依赖 overlay | 暂缺 |
+| §5.6 Transaction & Undo | Phase 3，eager memfs 原型 | 部分实现；copy-up/持久提交暂缺 |
 | §5.7 Provenance & Audit | §5.4、§13 | 内核追加 + 用户态 sink |
 | §7 Compositor | 不入内核 | 用户态 Wayland |
 

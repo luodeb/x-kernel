@@ -1,0 +1,21 @@
+[package]
+name = "agent-transaction-demo"
+description = "Userspace Agent Transaction contract and rollback demo"
+enabled = true
+order = 40
+
+[prepare]
+env = [
+  "RUSTFLAGS=-C linker=rust-lld -C link-self-contained=yes",
+  "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld",
+]
+commands = [
+  "cargo build --release --target aarch64-unknown-linux-musl",
+  "mkdir -p out",
+  "cp target/aarch64-unknown-linux-musl/release/agent-transaction-demo out/agent-transaction-demo",
+]
+
+[[install]]
+src = "out/agent-transaction-demo"
+dest = "/usr/local/bin/agent-transaction-demo"
+mode = "0755"

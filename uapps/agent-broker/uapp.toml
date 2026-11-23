@@ -1,0 +1,27 @@
+[package]
+name = "agent-broker"
+description = "X-AgentOS JSON-RPC broker backed by kernel Agent Tasks and Transactions"
+enabled = true
+order = 45
+
+[prepare]
+env = [
+  "RUSTFLAGS=-C linker=rust-lld -C link-self-contained=yes",
+  "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld",
+]
+commands = [
+  "cargo build --release --target aarch64-unknown-linux-musl",
+  "mkdir -p out",
+  "cp target/aarch64-unknown-linux-musl/release/agent-broker-server out/agent-broker-server",
+]
+
+[[install]]
+src = "out/agent-broker-server"
+dest = "/usr/local/bin/agent-broker-server"
+mode = "0755"
+
+[[autostart]]
+name = "agent-broker-server"
+command = "/usr/local/bin/agent-broker-server --listen 0.0.0.0:5555 --workspace-root /workspace"
+background = true
+exit = false

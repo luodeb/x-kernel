@@ -206,6 +206,8 @@ posix-bpf = { path = "posix/bpf" }
 alloc-engine = { path = "mm/alloc-engine" }
 kvfs = { path = "fs/kvfs" }
 kquota = { path = "fs/quota" }
+ktxn = { path = "fs/transaction" }
+koverlay = { path = "fs/overlay" }
 anon_inodefs = { path = "fs/filesystems/anon_inodefs" }
 bpffs = { path = "fs/filesystems/bpffs" }
 memfs = { path = "fs/filesystems/memfs" }

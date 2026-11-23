@@ -325,7 +325,9 @@ impl Anchor {
             Self::Node { sb, ino } => {
                 let mut current = Some(path.dentry().clone());
                 while let Some(dentry) = current {
-                    if dentry.inode() == *ino && same_super_block(dentry.super_block(), sb) {
+                    if inode_number(&dentry) == Some(*ino)
+                        && same_super_block(dentry.super_block(), sb)
+                    {
                         return true;
                     }
                     current = dentry.parent();
@@ -340,7 +342,8 @@ impl Anchor {
                 let dentry = path.dentry();
                 dentry.name_snapshot().as_str() == &**name
                     && dentry.parent().is_some_and(|parent| {
-                        parent.inode() == *parent_ino && same_super_block(parent.super_block(), sb)
+                        inode_number(&parent) == Some(*parent_ino)
+                            && same_super_block(parent.super_block(), sb)
                     })
             }
         }
@@ -349,6 +352,10 @@ impl Anchor {
 
 /// One entry's resolved form: index, filesystem anchor, network peer.
 type ResolvedTarget = (usize, Option<Anchor>, Option<(IpAddr, u16)>);
+
+fn inode_number(dentry: &kvfs::Dentry) -> Option<u64> {
+    (!dentry.is_negative()).then(|| dentry.inode())
+}
 
 fn super_block_weak(path: &VfsPath) -> Weak<SuperBlock> {
     Arc::downgrade(path.mount().super_block())
@@ -564,6 +571,9 @@ pub struct AgentTaskIdentity {
     ///
     /// `None` is the unrestricted system task.
     budget: SpinNoIrq<Option<Budget>>,
+    /// Filesystem transaction shared by derived tasks unless they explicitly
+    /// create a nested transaction before their first fork.
+    active_txn: SpinNoIrq<Option<Arc<ktxn::Transaction>>>,
     state: AtomicU8,
 }
 
@@ -628,6 +638,7 @@ impl AgentTaskIdentity {
             namespaces: SpinNoIrq::new(None),
             cgroup: SpinNoIrq::new(None),
             budget: SpinNoIrq::new(None),
+            active_txn: SpinNoIrq::new(None),
             state: AtomicU8::new(STATE_LIVE),
         })
     }
@@ -661,6 +672,91 @@ impl AgentTaskIdentity {
     /// Derivation depth; the boot task is `0`.
     pub fn depth(&self) -> u16 {
         self.depth
+    }
+
+    /// Returns the transaction shared by this task and its descendants.
+    pub fn active_transaction(&self) -> Option<Arc<ktxn::Transaction>> {
+        self.active_txn.lock().clone()
+    }
+
+    /// Binds a transaction before the task's namespace bundle is consumed by
+    /// its first fork.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PermissionDenied` when the transaction names another owner and
+    /// `ResourceBusy` when a transaction is already bound or the task has
+    /// already started.
+    pub fn bind_transaction(&self, transaction: Arc<ktxn::Transaction>) -> KResult<()> {
+        if transaction.owner_task_id() != self.id {
+            return Err(KError::PermissionDenied);
+        }
+        let mut active = self.active_txn.lock();
+        if active.is_some() {
+            return Err(KError::ResourceBusy);
+        }
+        if self.namespaces.lock().is_none() {
+            return Err(KError::ResourceBusy);
+        }
+        *active = Some(transaction);
+        Ok(())
+    }
+
+    /// Removes a binding that was installed before a failed mount operation.
+    pub fn unbind_transaction(&self) {
+        *self.active_txn.lock() = None;
+    }
+
+    /// Mounts a transaction's staged filesystem into the task's private mount
+    /// namespace at the original workspace mountpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PermissionDenied` when the namespace is shared with the caller,
+    /// and `OperationNotSupported` when replacing the caller's root or cwd could
+    /// leave stale lower-filesystem paths behind.
+    pub fn mount_transaction(
+        &self,
+        lower: &VfsPath,
+        current_sb: &Arc<SuperBlock>,
+        cred: &kcred::Cred,
+    ) -> KResult<()> {
+        use ktask::current;
+
+        use crate::AsThread;
+
+        let process = current().as_thread().process().clone();
+        let caller_proxy = process.nsproxy()?;
+        let proxy = self
+            .namespaces
+            .lock()
+            .as_ref()
+            .map(|binding| binding.proxy.clone())
+            .ok_or(KError::ResourceBusy)?;
+        if Arc::ptr_eq(caller_proxy.mnt_ns(), proxy.mnt_ns()) {
+            return Err(KError::PermissionDenied);
+        }
+        {
+            let fs_context = process.fs_context()?;
+            let fs = fs_context.lock();
+            let (root, pwd) = fs.root_and_pwd();
+            let root_is_lower = root.ptr_eq(lower) || root.path_below(lower).is_ok();
+            let pwd_is_lower = pwd.ptr_eq(lower) || pwd.path_below(lower).is_ok();
+            if root_is_lower || pwd_is_lower {
+                return Err(KError::OperationNotSupported);
+            }
+        }
+        let absolute = lower.absolute_path()?.to_string();
+        let namespace_root = proxy.mnt_ns().visible_root_path();
+        let mountpoint = Filename::new(absolute).lookup_at(
+            &namespace_root,
+            &namespace_root,
+            LookupIntent::Open,
+            LookupFlags::empty(),
+            cred,
+        )?;
+        proxy.mnt_ns().attach(&mountpoint, current_sb)?;
+        Ok(())
     }
 
     /// Whether this task carries no capability set at all.
@@ -706,6 +802,11 @@ impl AgentTaskIdentity {
         use crate::AsThread;
 
         self.revoke()?;
+        if let Some(transaction) = self.active_transaction()
+            && transaction.state() == ktxn::TransactionState::Active
+        {
+            transaction.abort()?;
+        }
         let mut targets = 0u64;
         // Ownership for reclamation is the identity the process **runs under**,
         // not the one that paid for it: `agent_fork` charges the parent but
@@ -894,6 +995,7 @@ impl AgentTaskIdentity {
                     processes: granted_spawn,
                     memory_bytes: wanted_memory.min(parent_memory),
                 })),
+                active_txn: SpinNoIrq::new(self.active_txn.lock().clone()),
                 state: AtomicU8::new(STATE_LIVE),
             }),
             requested: requested_len,
@@ -941,6 +1043,13 @@ impl AgentTaskIdentity {
         );
         if self.is_revoked() {
             out.push_str("revoked\n");
+        }
+        if let Some(transaction) = self.active_transaction() {
+            out.push_str(&format!(
+                "transaction {} {}\n",
+                transaction.id(),
+                transaction.state().as_str()
+            ));
         }
         match &*grants {
             None => out.push_str("grants unrestricted\n"),
@@ -1307,13 +1416,31 @@ impl OpenAccessPolicy for AgentTaskOpenPolicy {
         };
         let task = thread.process().agent_task();
         if task.is_revoked() {
-            record(&task, "open", path.dentry().inode(), false);
+            record(
+                &task,
+                "open",
+                inode_number(path.dentry()).unwrap_or(0),
+                false,
+            );
             return Err(KError::PermissionDenied);
         }
-        if task.is_unrestricted() || task.permits_open(path, access) {
+        if task.is_unrestricted() {
+            return Ok(());
+        }
+        let logical_path = match task.active_transaction() {
+            Some(transaction) => transaction.logical_path(path)?,
+            None => None,
+        };
+        let authorization_path = logical_path.as_ref().unwrap_or(path);
+        if task.permits_open(authorization_path, access) {
             Ok(())
         } else {
-            record(&task, "open", path.dentry().inode(), false);
+            record(
+                &task,
+                "open",
+                inode_number(path.dentry()).unwrap_or(0),
+                false,
+            );
             Err(KError::PermissionDenied)
         }
     }

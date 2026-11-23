@@ -204,10 +204,10 @@ fn seccomp_observes_private_syscalls() {
 /// handler decides rather than `ENOSYS`. Testing "unimplemented reports ENOSYS"
 /// against an implemented slot would silently stop testing anything.
 #[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
-const PRIVATE_FREE: usize = 253;
+const PRIVATE_FREE: usize = 256;
 
 #[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
-const PRIVATE_FILTERED: usize = 255;
+const PRIVATE_FILTERED: usize = 257;
 
 /// Encodes a negative errno the way the syscall return path does.
 #[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]

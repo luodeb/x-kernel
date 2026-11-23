@@ -24,6 +24,14 @@ fn restricted(spec: &str) -> Arc<AgentTaskIdentity> {
         .task
 }
 
+
+#[def_test]
+fn negative_dentries_have_no_inode_number_for_authorization() {
+    let parent = kvfs::Dentry::new_negative(None, "parent".to_string());
+    let child = kvfs::Dentry::new_negative(Some(parent), "child".to_string());
+    unittest::assert_eq!(inode_number(&child), None);
+}
+
 #[def_test]
 fn spec_parsing_ignores_comments_and_blank_lines() {
     let caps = agent_task::parse_spec(

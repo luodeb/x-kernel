@@ -1,0 +1,20 @@
+[package]
+name = "ktxn"
+description = "Agent transaction lifecycle and filesystem commit backend contracts"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[dependencies]
+anon_inodefs.workspace = true
+kcred.workspace = true
+kerrno.workspace = true
+kvfs.workspace = true
+kspin = { workspace = true }
+unittest.workspace = true
+
+[lints]
+workspace = true

@@ -346,6 +346,134 @@ mod sys_agent_task_status {
     }
 }
 
+#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+mod sys_agent_txn_create {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    use kerrno::{KError, KResult};
+    use kprocess::{AgentTaskFd, AsThread};
+    use ktask::current;
+    use ktxn::AgentTxnFd;
+
+    pub(super) const NR: usize = 9;
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+    pub(super) fn call(task_fd: i32, root_fd: i32, flags: u64) -> KResult<isize> {
+        if flags != 0 {
+            return Err(KError::InvalidInput);
+        }
+        let files = kprocess::current_files();
+        let task_file = files.get_file(task_fd)?;
+        let task = AgentTaskFd::from_file(&task_file)?.task().clone();
+        let caller = current().as_thread().process().agent_task();
+        if !caller.covers(&task) {
+            return Err(KError::PermissionDenied);
+        }
+        let root = files.get_file(root_fd)?;
+        if !root.is_dir() {
+            return Err(KError::NotADirectory);
+        }
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let (transaction, current) = koverlay::create_transaction(
+            id,
+            task.id(),
+            caller.id(),
+            root.path().clone(),
+            kprocess::current_cred(),
+        )?;
+        task.bind_transaction(transaction.clone())?;
+        if let Err(error) = task.mount_transaction(root.path(), &current, &kprocess::current_cred())
+        {
+            task.unbind_transaction();
+            return Err(error);
+        }
+        let file = AgentTxnFd::new_file(transaction, kprocess::current_cred())?;
+        files.add_file(file, true).map(|fd| fd as isize)
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+mod sys_agent_txn_ctl {
+    use kerrno::{KError, KResult};
+    use kprocess::AsThread;
+    use ktask::current;
+    use ktxn::AgentTxnFd;
+    use posix_types::UserPtr;
+
+    pub(super) const NR: usize = 10;
+    const SEAL: u64 = 0;
+    const COMMIT: u64 = 1;
+    const ABORT: u64 = 2;
+    const ROLLBACK: u64 = 3;
+
+    pub(super) fn call(fd: i32, operation: u64, argument: usize) -> KResult<isize> {
+        let file = kprocess::current_files().get_file(fd)?;
+        let transaction = AgentTxnFd::from_file(&file)?.transaction().clone();
+        let caller = current().as_thread().process().agent_task();
+        if caller.id() != transaction.controller_task_id() {
+            return Err(KError::PermissionDenied);
+        }
+        match operation {
+            SEAL => transaction.seal().map(|_| 0),
+            COMMIT => {
+                let digest = UserPtr::<[u8; 32]>::from(argument as *mut [u8; 32])
+                    .read_vm()
+                    .map_err(|_| KError::BadAddress)?;
+                transaction.commit(&digest).map(|()| 0)
+            }
+            ABORT => transaction.abort().map(|()| 0),
+            ROLLBACK => transaction.rollback().map(|()| 0),
+            _ => Err(KError::InvalidInput),
+        }
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+mod sys_agent_txn_read {
+    use core::ffi::c_char;
+
+    use kerrno::{KError, KResult};
+    use kprocess::AsThread;
+    use ktask::current;
+    use ktxn::AgentTxnFd;
+    use posix_types::UserPtr;
+
+    pub(super) const NR: usize = 11;
+    const STATUS: u64 = 0;
+    const DIFF_MANIFEST: u64 = 1;
+
+    pub(super) fn call(
+        fd: i32,
+        kind: u64,
+        offset: u64,
+        buf: *mut c_char,
+        len: usize,
+    ) -> KResult<isize> {
+        let file = kprocess::current_files().get_file(fd)?;
+        let transaction = AgentTxnFd::from_file(&file)?.transaction().clone();
+        let caller = current().as_thread().process().agent_task();
+        if caller.id() != transaction.controller_task_id() {
+            return Err(KError::PermissionDenied);
+        }
+        let text = match kind {
+            STATUS => transaction.describe(),
+            DIFF_MANIFEST => transaction.diff_manifest()?,
+            _ => return Err(KError::InvalidInput),
+        };
+        let bytes = text.as_bytes();
+        let offset = usize::try_from(offset).map_err(|_| KError::InvalidInput)?;
+        if offset > bytes.len() {
+            return Err(KError::InvalidInput);
+        }
+        let remaining = &bytes[offset..];
+        let written = remaining.len().min(len);
+        UserPtr::<u8>::from(buf)
+            .write_vm_slice(&remaining[..written])
+            .map_err(|_| KError::BadAddress)?;
+        Ok(bytes.len() as isize)
+    }
+}
+
 /// Dispatches a private syscall, or returns `None` when `uctx` carries an
 /// ordinary Linux syscall number.
 ///
@@ -370,6 +498,21 @@ pub(crate) fn dispatch(uctx: &mut UserContext) -> Option<UserThreadRuntimeAction
                 uctx.arg0() as *const core::ffi::c_char,
                 uctx.arg1() as *const core::ffi::c_char,
                 uctx.arg2() as u64,
+            ),
+            sys_agent_txn_create::NR => sys_agent_txn_create::call(
+                uctx.arg0() as i32,
+                uctx.arg1() as i32,
+                uctx.arg2() as u64,
+            ),
+            sys_agent_txn_ctl::NR => {
+                sys_agent_txn_ctl::call(uctx.arg0() as i32, uctx.arg1() as u64, uctx.arg2())
+            }
+            sys_agent_txn_read::NR => sys_agent_txn_read::call(
+                uctx.arg0() as i32,
+                uctx.arg1() as u64,
+                uctx.arg2() as u64,
+                uctx.arg3() as *mut core::ffi::c_char,
+                uctx.arg4(),
             ),
             sys_agent_task_enter::NR => sys_agent_task_enter::call(uctx.arg0() as i32),
             sys_agent_fork::NR => sys_agent_fork::call(uctx.arg0() as i32, uctx),

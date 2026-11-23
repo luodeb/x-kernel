@@ -1010,6 +1010,13 @@ impl Path {
         &self.dentry
     }
 
+    /// Resolves one child beneath this directory without following mounts.
+    pub fn child(&self, name: &str) -> VfsResult<Self> {
+        self.dentry
+            .lookup(name)
+            .map(|entry| self.with_dentry(entry))
+    }
+
     /// Returns a cached child inode or inserts a filesystem-created child.
     pub fn cached_child_inode_or_insert_with(
         &self,

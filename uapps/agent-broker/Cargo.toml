@@ -1,0 +1,19 @@
+[package]
+name = "agent-broker"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "agent-broker-server"
+path = "src/main.rs"
+
+[dependencies]
+agent-contract = { path = "../agent-contract" }
+sha2 = "0.11"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace]

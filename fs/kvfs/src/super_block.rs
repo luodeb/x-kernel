@@ -677,6 +677,18 @@ impl SuperBlock {
         self.flags.insert(SuperBlockFlags::RDONLY);
     }
 
+    /// Restores write admission after a failed internal freeze operation.
+    pub fn clear_read_only(&self) {
+        let mut flags = self.flags();
+        flags.remove(SuperBlockFlags::RDONLY);
+        self.flags.store(flags);
+    }
+
+    /// Excludes filesystem writers while a control operation takes a snapshot.
+    pub fn quiesce_writes(&self) -> crate::RwLockWriteGuard<'_, ()> {
+        self.umount_lock.write()
+    }
+
     /// Returns whether the superblock has finished initializing and has not
     /// started dying — a cached instance must not be handed out for a new
     /// mount while it is shutting down, or the mount retry loop can keep
