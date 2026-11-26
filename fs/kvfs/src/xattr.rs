@@ -243,6 +243,7 @@ impl Path {
         flags: XattrSetFlags,
         cred: &Cred,
     ) -> VfsResult<()> {
+        crate::access_policy::check_setattr_access(self)?;
         let _write_guard = self.lock_writable_mount()?;
         let inode = self.inode();
         check_xattr_permission(&inode, name, XattrAccess::Write, cred)?;
@@ -255,6 +256,7 @@ impl Path {
     /// Removing `security.*` requires effective `CAP_SYS_ADMIN` until KVFS has
     /// an LSM authorization hook.
     pub fn remove_xattr(&self, name: &XattrName, cred: &Cred) -> VfsResult<()> {
+        crate::access_policy::check_setattr_access(self)?;
         let _write_guard = self.lock_writable_mount()?;
         let inode = self.inode();
         check_xattr_permission(&inode, name, XattrAccess::Write, cred)?;

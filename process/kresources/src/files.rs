@@ -100,10 +100,19 @@ impl TaskFiles {
     ///
     /// # Errors
     ///
-    /// Returns `KError::NoSuchProcess` after files detachment or
-    /// `KError::BadFileDescriptor` if the descriptor is absent.
+    /// Returns `KError::NoSuchProcess` after files detachment,
+    /// `KError::BadFileDescriptor` if the descriptor is absent, or
+    /// `KError::PermissionDenied` if the authority it was opened under is
+    /// withdrawn.
+    ///
+    /// This is the one path every descriptor-taking syscall resolves through,
+    /// so it is also where a descriptor's granting authority is re-checked:
+    /// after revocation the descriptor still exists (and can be closed), but
+    /// using it fails with `KError::PermissionDenied`.
     pub fn get_file(&self, fd: c_int) -> kerrno::KResult<Arc<VfsFile>> {
-        self.with_fd_table(|fd_table| fd_table.read().get_file(fd))
+        let file = self.with_fd_table(|fd_table| fd_table.read().get_file(fd))?;
+        file.check_authority()?;
+        Ok(file)
     }
 
     /// Returns a stable snapshot of the descriptor entry.

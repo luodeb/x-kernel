@@ -42,8 +42,8 @@ use kerrno::{KError, KResult};
 use kspin::SpinNoIrq;
 use ksync::static_lock;
 use kvfs::{
-    Filename, LookupFlags, LookupIntent, OpenAccess, OpenAccessPolicy, Path as VfsPath, SuperBlock,
-    VfsFile,
+    Authority, Filename, LookupFlags, LookupIntent, OpenAccess, OpenAccessPolicy, Path as VfsPath,
+    SuperBlock, VfsFile,
 };
 use sha2::{Digest, Sha256};
 
@@ -149,7 +149,7 @@ pub fn check_current_exec(file: &VfsFile) -> KResult<()> {
         return Ok(());
     }
     let image = identity_of(file)?;
-    if task.is_revoked() {
+    if task.is_withdrawn_in_chain() {
         let target = u64::from_str_radix(&image[7..23.min(image.len())], 16).unwrap_or(0);
         record(&task, "exec", target, false);
         return Err(KError::PermissionDenied);
@@ -222,6 +222,45 @@ impl AuditRing {
 
 static_lock! {
 static AUDIT: ksync::RwLock<AuditRing> = ksync::RwLock::new(AuditRing::new());
+}
+
+/// Files obtained under a restricted grant that have been mapped shared.
+///
+/// Revocation has to reach their page tables, and a task does not know its
+/// descendants, so the index runs from file to authority: at revoke time every
+/// entry whose authority is now withdrawn is zapped. Weak, so the index never
+/// keeps a file open; dead entries are pruned on the next revoke or insert.
+static SHARED_MAPPED: SpinNoIrq<Vec<Weak<VfsFile>>> = SpinNoIrq::new(Vec::new());
+
+/// Notes that `file`, stamped with an authority, now backs a shared mapping.
+pub fn track_shared_mapping(file: &Arc<VfsFile>) {
+    let mut index = SHARED_MAPPED.lock();
+    index.retain(|weak| weak.strong_count() > 0);
+    if !index.iter().any(|weak| weak.as_ptr() == Arc::as_ptr(file)) {
+        index.push(Arc::downgrade(file));
+    }
+}
+
+/// Zaps every shared mapping whose file's authority is now withdrawn.
+///
+/// Returns how many files were zapped. Runs after the revoked state is
+/// published, so a fault racing with it re-checks and is refused.
+fn zap_withdrawn_mappings() -> usize {
+    let withdrawn: Vec<Arc<VfsFile>> = {
+        let mut index = SHARED_MAPPED.lock();
+        index.retain(|weak| weak.strong_count() > 0);
+        index
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|file| file.authority_withdrawn())
+            .collect()
+    };
+    for file in &withdrawn {
+        if let Err(err) = file.mapping().zap_mappings() {
+            warn!("agent_task: failed to zap a revoked shared mapping: {err:?}");
+        }
+    }
+    withdrawn.len()
 }
 
 /// Records one decision.
@@ -316,6 +355,27 @@ impl Anchor {
             sb: super_block_weak(parent),
             parent_ino: parent.dentry().inode(),
             name: name.into(),
+        }
+    }
+
+    /// Whether a new entry `name` directly inside `parent` would be the
+    /// anchored object or below it.
+    ///
+    /// The entry does not exist yet, so it cannot be resolved: a `Node`
+    /// anchor covers it when it covers the parent directory, and an `Entry`
+    /// anchor when it names exactly this parent and name.
+    fn permits_child(&self, parent: &VfsPath, name: &str) -> bool {
+        match self {
+            Self::Node { .. } => self.permits(parent),
+            Self::Entry {
+                sb,
+                parent_ino,
+                name: anchored,
+            } => {
+                &**anchored == name
+                    && inode_number(parent.dentry()) == Some(*parent_ino)
+                    && same_super_block(parent.dentry().super_block(), sb)
+            }
         }
     }
 
@@ -779,7 +839,8 @@ impl AgentTaskIdentity {
             return Err(KError::PermissionDenied);
         }
         self.state.store(STATE_REVOKED, Ordering::Release);
-        record(self, "revoke", 0, true);
+        let zapped = zap_withdrawn_mappings();
+        record(self, "revoke", zapped as u64, true);
         Ok(())
     }
 
@@ -834,6 +895,24 @@ impl AgentTaskIdentity {
     /// Whether the task has been revoked.
     pub fn is_revoked(&self) -> bool {
         self.state.load(Ordering::Acquire) == STATE_REVOKED
+    }
+
+    /// Whether this task or any task it was derived from has been revoked.
+    ///
+    /// This, not [`Self::is_revoked`], is what every enforcement point asks.
+    /// A child's grants are carved out of its parent's, so withdrawing any link
+    /// in the chain withdraws everything below it -- new acquisitions, held
+    /// descriptors and mappings alike. `is_revoked` only reports this task's
+    /// own state, for status and bookkeeping.
+    pub fn is_withdrawn_in_chain(&self) -> bool {
+        let mut current = Some(self);
+        while let Some(task) = current {
+            if task.is_revoked() {
+                return true;
+            }
+            current = task.parent.as_deref();
+        }
+        false
     }
 
     /// Number of held entries, or `None` when unrestricted.
@@ -905,7 +984,7 @@ impl AgentTaskIdentity {
         agent: Option<Box<str>>,
         namespaces: Option<NamespaceBinding>,
     ) -> KResult<Derivation> {
-        if self.is_revoked() {
+        if self.is_withdrawn_in_chain() {
             return Err(KError::PermissionDenied);
         }
         if spec.len() > MAX_SPEC_LEN {
@@ -1043,6 +1122,8 @@ impl AgentTaskIdentity {
         );
         if self.is_revoked() {
             out.push_str("revoked\n");
+        } else if self.is_withdrawn_in_chain() {
+            out.push_str("withdrawn (an ancestor is revoked)\n");
         }
         if let Some(transaction) = self.active_transaction() {
             out.push_str(&format!(
@@ -1209,7 +1290,7 @@ impl AgentTaskIdentity {
     /// gives a fork that hits `RLIMIT_NPROC`: the caller had the authority, it
     /// has no capacity.
     pub fn charge_spawn(&self) -> KResult<()> {
-        if self.is_revoked() {
+        if self.is_withdrawn_in_chain() {
             return Err(KError::PermissionDenied);
         }
         let (live, _) = self.usage();
@@ -1399,11 +1480,135 @@ impl AgentTaskIdentity {
     }
 }
 
-/// Enforces [`AgentTaskIdentity::permits_open`] for every user open.
+/// The `fs.*` kinds whose grants depend on where an object sits, and so can
+/// change when an entry moves or gains a name. `fs.exec` is not one of them: it
+/// names content, wherever that content lives.
+const PLACE_KINDS: [Kind; 2] = [Kind::FsRead, Kind::FsWrite];
+
+impl AgentTaskIdentity {
+    /// Whether an `fs.write` grant covers creating `name` inside `parent`.
+    pub fn permits_create(&self, parent: &VfsPath, name: &str) -> bool {
+        self.permits_entry(Kind::FsWrite, parent, name)
+    }
+
+    /// Whether an `fs.write` grant covers removing `name` from `parent`.
+    ///
+    /// Removing an entry writes the directory that holds it, exactly as
+    /// creating one does; the removed object's own grants are irrelevant.
+    pub fn permits_remove(&self, parent: &VfsPath, name: &str) -> bool {
+        self.permits_entry(Kind::FsWrite, parent, name)
+    }
+
+    /// Whether the entry `from_name` in `from_parent` may move to `to_name`
+    /// in `to_parent`.
+    ///
+    /// Both ends must be writable. On top of that the move must not widen
+    /// authority: whatever a grant would allow at the destination, some grant
+    /// must already allow at the source, or a task holding `fs.write` on two
+    /// directories could carry an object it may not read into one it may read.
+    /// This is the rule Landlock enforces with `LANDLOCK_ACCESS_FS_REFER`.
+    ///
+    /// Both sides are judged by parent and name, never by the inode found
+    /// there: a rename does not lock the name before this check runs, and a
+    /// decision about one object must not be spent on another.
+    pub fn permits_move(
+        &self,
+        from_parent: &VfsPath,
+        from_name: &str,
+        to_parent: &VfsPath,
+        to_name: &str,
+    ) -> bool {
+        self.permits_create(from_parent, from_name)
+            && self.permits_create(to_parent, to_name)
+            && PLACE_KINDS.iter().all(|&kind| {
+                !self.permits_entry(kind, to_parent, to_name)
+                    || self.permits_entry(kind, from_parent, from_name)
+            })
+    }
+
+    /// Whether the existing object `source` may gain the name `name` in
+    /// `parent`: the new entry must be creatable, and it must not reach the
+    /// object with any authority the object does not already have.
+    pub fn permits_link(&self, source: &VfsPath, parent: &VfsPath, name: &str) -> bool {
+        self.permits_create(parent, name)
+            && PLACE_KINDS.iter().all(|&kind| {
+                !self.permits_entry(kind, parent, name) || self.permits_object(kind, source)
+            })
+    }
+
+    /// Whether an `fs.write` grant covers changing the attributes of `path`.
+    pub fn permits_setattr(&self, path: &VfsPath) -> bool {
+        self.permits_object(Kind::FsWrite, path)
+    }
+
+    /// Whether a `kind` grant covers the entry `name` in `parent`, which may
+    /// not exist yet.
+    fn permits_entry(&self, kind: Kind, parent: &VfsPath, name: &str) -> bool {
+        let grants = self.grants.lock();
+        let Some(list) = grants.as_ref() else {
+            return true;
+        };
+        list.iter().any(|cap| {
+            cap.kind == kind
+                && cap
+                    .anchor
+                    .as_ref()
+                    .is_some_and(|anchor| anchor.permits_child(parent, name))
+        })
+    }
+
+    /// Whether a `kind` grant covers the existing object at `path`.
+    fn permits_object(&self, kind: Kind, path: &VfsPath) -> bool {
+        let grants = self.grants.lock();
+        let Some(list) = grants.as_ref() else {
+            return true;
+        };
+        list.iter().any(|cap| {
+            cap.kind == kind
+                && cap
+                    .anchor
+                    .as_ref()
+                    .is_some_and(|anchor| anchor.permits(path))
+        })
+    }
+}
+
+impl Authority for AgentTaskIdentity {
+    fn is_withdrawn(&self) -> bool {
+        self.is_withdrawn_in_chain()
+    }
+
+    fn note_denied_use(&self, object: u64) {
+        record(self, "use", object, false);
+    }
+}
+
+/// The calling process's task as a descriptor authority, or `None` when the
+/// caller is a kernel task or unrestricted (nothing to re-check on use).
+pub fn current_authority() -> Option<Arc<dyn Authority>> {
+    use ktask::current;
+
+    use crate::AsThread;
+
+    let task_ref = current();
+    let thread = task_ref.try_as_thread()?;
+    let task = thread.process().agent_task();
+    if task.is_unrestricted() {
+        return None;
+    }
+    Some(task as Arc<dyn Authority>)
+}
+
+/// Enforces [`AgentTaskIdentity::permits_open`] for every user open, and the
+/// `permits_*` rules for every change that does not open anything.
 struct AgentTaskOpenPolicy;
 
 impl OpenAccessPolicy for AgentTaskOpenPolicy {
-    fn check_open(&self, path: &VfsPath, access: OpenAccess) -> KResult<()> {
+    fn check_open(
+        &self,
+        path: &VfsPath,
+        access: OpenAccess,
+    ) -> KResult<Option<Arc<dyn Authority>>> {
         use ktask::current;
 
         use crate::AsThread;
@@ -1412,10 +1617,10 @@ impl OpenAccessPolicy for AgentTaskOpenPolicy {
         let Some(thread) = task_ref.try_as_thread() else {
             // A kernel task has no agent identity; every user open that reaches
             // here on its behalf was already authorised by the syscall layer.
-            return Ok(());
+            return Ok(None);
         };
         let task = thread.process().agent_task();
-        if task.is_revoked() {
+        if task.is_withdrawn_in_chain() {
             record(
                 &task,
                 "open",
@@ -1425,7 +1630,7 @@ impl OpenAccessPolicy for AgentTaskOpenPolicy {
             return Err(KError::PermissionDenied);
         }
         if task.is_unrestricted() {
-            return Ok(());
+            return Ok(None);
         }
         let logical_path = match task.active_transaction() {
             Some(transaction) => transaction.logical_path(path)?,
@@ -1433,7 +1638,9 @@ impl OpenAccessPolicy for AgentTaskOpenPolicy {
         };
         let authorization_path = logical_path.as_ref().unwrap_or(path);
         if task.permits_open(authorization_path, access) {
-            Ok(())
+            // The descriptor carries the grant with it, so revoking the task
+            // later reaches this open too, not only the next one.
+            Ok(Some(task as Arc<dyn Authority>))
         } else {
             record(
                 &task,
@@ -1443,6 +1650,98 @@ impl OpenAccessPolicy for AgentTaskOpenPolicy {
             );
             Err(KError::PermissionDenied)
         }
+    }
+
+    fn check_create(&self, parent: &VfsPath, name: &str) -> KResult<()> {
+        check_change("create", parent, |task| {
+            Ok(task.permits_create(&logical_path(task, parent)?, name))
+        })
+    }
+
+    fn check_remove(&self, parent: &VfsPath, name: &str) -> KResult<()> {
+        check_change("remove", parent, |task| {
+            Ok(task.permits_remove(&logical_path(task, parent)?, name))
+        })
+    }
+
+    fn check_move(
+        &self,
+        from_parent: &VfsPath,
+        from_name: &str,
+        to_parent: &VfsPath,
+        to_name: &str,
+    ) -> KResult<()> {
+        check_change("rename", from_parent, |task| {
+            Ok(task.permits_move(
+                &logical_path(task, from_parent)?,
+                from_name,
+                &logical_path(task, to_parent)?,
+                to_name,
+            ))
+        })
+    }
+
+    fn check_link(&self, source: &VfsPath, parent: &VfsPath, name: &str) -> KResult<()> {
+        check_change("link", parent, |task| {
+            Ok(task.permits_link(
+                &logical_path(task, source)?,
+                &logical_path(task, parent)?,
+                name,
+            ))
+        })
+    }
+
+    fn check_setattr(&self, path: &VfsPath) -> KResult<()> {
+        check_change("setattr", path, |task| {
+            Ok(task.permits_setattr(&logical_path(task, path)?))
+        })
+    }
+}
+
+/// Where `path` sits for authorization: inside an active transaction the task
+/// works on a staged copy, and its grants name the real workspace that copy
+/// stands for.
+fn logical_path(task: &AgentTaskIdentity, path: &VfsPath) -> KResult<VfsPath> {
+    let logical = match task.active_transaction() {
+        Some(transaction) => transaction.logical_path(path)?,
+        None => None,
+    };
+    Ok(logical.unwrap_or_else(|| path.clone()))
+}
+
+/// Judges one namespace or attribute change by the calling task.
+///
+/// A withdrawn task is refused everything, before its grants are consulted; an
+/// unrestricted one is not judged at all. Every refusal is audited as `event`
+/// against `object`'s inode, the directory for an entry change.
+fn check_change(
+    event: &'static str,
+    object: &VfsPath,
+    permits: impl FnOnce(&AgentTaskIdentity) -> KResult<bool>,
+) -> KResult<()> {
+    use ktask::current;
+
+    use crate::AsThread;
+
+    let task_ref = current();
+    let Some(thread) = task_ref.try_as_thread() else {
+        // A kernel task has no agent identity.
+        return Ok(());
+    };
+    let task = thread.process().agent_task();
+    let target = inode_number(object.dentry()).unwrap_or(0);
+    if task.is_withdrawn_in_chain() {
+        record(&task, event, target, false);
+        return Err(KError::PermissionDenied);
+    }
+    if task.is_unrestricted() {
+        return Ok(());
+    }
+    if permits(&task)? {
+        Ok(())
+    } else {
+        record(&task, event, target, false);
+        Err(KError::PermissionDenied)
     }
 }
 
@@ -1470,7 +1769,7 @@ pub fn check_connect(peer: (IpAddr, u16)) -> KResult<()> {
         return Ok(());
     };
     let task = thread.process().agent_task();
-    if task.is_revoked() {
+    if task.is_withdrawn_in_chain() {
         record(&task, "connect", pack_peer(peer), false);
         return Err(KError::PermissionDenied);
     }
@@ -1480,6 +1779,114 @@ pub fn check_connect(peer: (IpAddr, u16)) -> KResult<()> {
         record(&task, "connect", pack_peer(peer), false);
         Err(KError::PermissionDenied)
     }
+}
+
+/// The calling process's task, or `None` for a kernel task.
+fn current_task() -> Option<Arc<AgentTaskIdentity>> {
+    use ktask::current;
+
+    use crate::AsThread;
+
+    let task_ref = current();
+    let thread = task_ref.try_as_thread()?;
+    Some(thread.process().agent_task())
+}
+
+/// Enforces which kinds of socket a restricted task may create at all.
+///
+/// A task's network authority is `net.connect` to literal addresses, so it may
+/// only hold sockets whose every outbound path names such an address or a
+/// filesystem object: TCP and UDP over IPv4, and Unix sockets. Raw IP, packet,
+/// vsock and netlink sockets reach the network or the host without passing an
+/// address the task was granted, so a restricted task cannot create them.
+/// `socketpair` is not judged: its two ends are connected to each other and to
+/// nothing else.
+///
+/// # Errors
+///
+/// `KError::PermissionDenied` for a withdrawn task, and for a restricted task
+/// asking for any other family or type.
+pub fn check_socket(family: u32, ty: u32) -> KResult<()> {
+    const AF_UNIX: u32 = 1;
+    const AF_INET: u32 = 2;
+    const SOCK_STREAM: u32 = 1;
+    const SOCK_DGRAM: u32 = 2;
+
+    let Some(task) = current_task() else {
+        return Ok(());
+    };
+    let object = (u64::from(family) << 8) | u64::from(ty);
+    if task.is_withdrawn_in_chain() {
+        record(&task, "socket", object, false);
+        return Err(KError::PermissionDenied);
+    }
+    let permitted = task.is_unrestricted()
+        || family == AF_UNIX
+        || (family == AF_INET && (ty == SOCK_STREAM || ty == SOCK_DGRAM));
+    if permitted {
+        Ok(())
+    } else {
+        record(&task, "socket", object, false);
+        Err(KError::PermissionDenied)
+    }
+}
+
+/// Enforces reaching a Unix socket by path: connecting or sending to it.
+///
+/// Linux asks for write permission on the socket inode for the same act, so the
+/// task needs `fs.write` covering the socket file itself, judged by object like
+/// every other filesystem grant.
+///
+/// # Errors
+///
+/// `KError::PermissionDenied` for a withdrawn task, or a restricted task with no
+/// `fs.write` covering `path`.
+pub fn check_unix_path(path: &VfsPath) -> KResult<()> {
+    check_change("unix", path, |task| {
+        Ok(task.permits_object(Kind::FsWrite, &logical_path(task, path)?))
+    })
+}
+
+/// Which task bound an abstract Unix socket, recorded at bind time.
+///
+/// Abstract names live outside the filesystem, so no grant can name them. A
+/// restricted task may reach one only if a process of its own task or of a task
+/// derived from it bound it -- the scoping Landlock applies to the same sockets.
+#[derive(Clone)]
+pub struct UnixScope(Option<Arc<AgentTaskIdentity>>);
+
+/// The scope of the calling process, captured when it binds an abstract name.
+/// Unrestricted binders (and kernel callers) record no scope.
+pub fn current_unix_scope() -> UnixScope {
+    UnixScope(current_task().filter(|task| !task.is_unrestricted()))
+}
+
+/// Enforces reaching an abstract Unix socket bound by `binder`.
+///
+/// # Errors
+///
+/// `KError::PermissionDenied` for a withdrawn task, or a restricted task when
+/// the socket was bound outside its own subtree of tasks.
+pub fn check_unix_abstract(binder: &UnixScope) -> KResult<()> {
+    let Some(task) = current_task() else {
+        return Ok(());
+    };
+    if task.is_withdrawn_in_chain() {
+        record(&task, "unix", 0, false);
+        return Err(KError::PermissionDenied);
+    }
+    if task.is_unrestricted() {
+        return Ok(());
+    }
+    let mut current = binder.0.as_deref();
+    while let Some(bound_by) = current {
+        if core::ptr::eq(bound_by, Arc::as_ptr(&task)) {
+            return Ok(());
+        }
+        current = bound_by.parent.as_deref();
+    }
+    record(&task, "unix", 0, false);
+    Err(KError::PermissionDenied)
 }
 
 /// Enforces namespace containment for `setns`.
@@ -1498,7 +1905,7 @@ pub fn check_connect(peer: (IpAddr, u16)) -> KResult<()> {
 /// `KError::PermissionDenied` when the target is outside the recorded bundle.
 pub fn check_setns(process: &crate::Process, target: &kns::NsFd) -> KResult<()> {
     let task = process.agent_task();
-    if task.is_revoked() {
+    if task.is_withdrawn_in_chain() {
         record(&task, "setns", 0, false);
         return Err(KError::PermissionDenied);
     }
@@ -1539,14 +1946,18 @@ fn pack_peer((ip, port): (IpAddr, u16)) -> u64 {
 ///
 /// `KError::NoMemory` when the mapping would exceed a limit on the task's
 /// ancestor chain -- the same answer Linux gives `RLIMIT_AS`.
+///
+/// Revocation deliberately does **not** close this point. Memory is a budget,
+/// not authority over an object: refusing a revoked task's next allocation
+/// would turn revoke into a kill at whatever moment the allocator next asks,
+/// which is the outcome revoke exists to avoid (and the same reason private
+/// file mappings are left alone). File-backed mappings still need a descriptor,
+/// and `Files::get_file` refuses withdrawn ones; the budget keeps bounding the
+/// rest.
 pub fn check_memory(process: &crate::Process, additional: u64) -> KResult<()> {
     let task = process.agent_task();
     if task.is_unrestricted() {
         return Ok(());
-    }
-    if task.is_revoked() {
-        record(&task, "map", additional, false);
-        return Err(KError::PermissionDenied);
     }
     let (_, used) = task.usage();
     let wanted = used.saturating_add(additional);

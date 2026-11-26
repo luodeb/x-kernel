@@ -12,6 +12,7 @@ Broker 持有 controller txn fd；Agent 只看到 current mount。lower 可能�
 - Agent 继承控制 fd 后自行提交；ctl/read 强制当前 task id 等于 controller_task_id。
 - Seal 后普通 fd 写入；current superblock 只读并排空 writer。
 - 外部修改被提交或回滚覆盖；before/after 双向冲突检查返回 EBUSY。
+- 冲突检查误报：Version 若包含文件系统相关的字段（如目录大小），memfs 快照与 ext4 lower 永远不相等，凡是目录本身出现在变更里(删除或新建目录)的 Commit/Rollback 都返回 EBUSY，误删目录后无法通过 Commit/Rollback 闭环。目录 Version 只比较类型、mode、uid/gid。
 
 ## 故障管理
 
@@ -23,4 +24,4 @@ base/current 都包含完整工作区副本，可能包含敏感文件。事务�
 
 ## 已知限制
 
-没有持久审计、持久 undo、崩溃恢复、原子多文件发布、共享 mmap 冻结、符号链接和特殊文件支持。现有测试覆盖 memfs lower 的行为和 ext4 guest 端到端场景，但未覆盖故障注入、并发读者和掉电。
+没有持久审计、持久 undo、崩溃恢复、原子多文件发布、共享 mmap 冻结、符号链接和特殊文件支持。现有单元测试的 lower 也是 memfs，测不出跨文件系统的字段差异（上面的目录大小误报就是在 ext4 guest 端到端场景里发现的）；单元测试覆盖 memfs lower 的行为，ext4 guest 端到端场景覆盖跨文件系统，但未覆盖故障注入、并发读者和掉电。

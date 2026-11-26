@@ -183,7 +183,7 @@ Phase 1 之后这一行应当变成 `kernel` 层、并且带 `task` 列。
 
 ## `--kernel-task`：在 guest 里验证内核对象
 
-前面所有模式都在用户态建模。这个模式**直接调私有 syscall**（244/245/246），
+前面所有模式都在用户态建模。这个模式**直接调私有 syscall** `agent_ctl`（244，命令 `TASK_CREATE`/`TASK_ENTER`/`TASK_STATUS`），
 把内核里真正存下来的东西读回来：
 
 ```bash

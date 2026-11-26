@@ -103,6 +103,33 @@ impl AddressSpace {
         Ok(true)
     }
 
+    /// Removes every present PTE of every mapping of this object, in every
+    /// address space, and keeps both the VMAs and the cached pages.
+    ///
+    /// The next access through any mapping faults and asks the mapping's
+    /// runtime again. This is how withdrawn authority reaches memory that was
+    /// mapped while it was still live: the page tables are the only place a
+    /// mapping's authority is cached, so dropping them forces a re-check.
+    ///
+    /// Errors: `InvalidInput` outside sleepable task context;
+    /// `OperationNotSupported` when a view has no notifier.
+    ///
+    /// Locking: same as [`Self::invalidate_cached_pages`]; a busy MM is retried
+    /// after releasing the invalidate lock so its fault can unwind.
+    pub fn zap_mappings(&self) -> VfsResult<()> {
+        if !ktask::is_sleepable_context() {
+            return Err(VfsError::InvalidInput);
+        }
+        loop {
+            let guard = self.invalidate_lock.write();
+            if self.try_invalidate_mappings_range(0, None)? {
+                return Ok(());
+            }
+            drop(guard);
+            ktask::yield_now();
+        }
+    }
+
     /// Flushes and discards cached pages of a live inode after revoking mappings.
     ///
     /// The caller excludes buffered writers and backing-store policy changes.

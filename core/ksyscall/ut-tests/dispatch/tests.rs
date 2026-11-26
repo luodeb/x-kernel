@@ -123,11 +123,7 @@ fn dispatch_legacy_epoll_create_maps_number_and_arguments() {
 #[def_test(user, serial)]
 fn private_syscall_range_is_free_in_the_linux_table() {
     assert!(Sysno::new(PRIVATE_FREE).is_none());
-    assert!(Sysno::new(244).is_none(), "244 is assigned to agent_task_create");
-    assert!(
-        Sysno::new(250).is_none(),
-        "250 is assigned to agent_task_audit"
-    );
+    assert!(Sysno::new(244).is_none(), "244 is assigned to agent_ctl");
     assert!(Sysno::new(PRIVATE_FILTERED).is_none());
     // The range is bounded by real syscalls on both sides.
     assert!(Sysno::new(243).is_some(), "recvmmsg must stay below the range");
@@ -197,12 +193,72 @@ fn seccomp_observes_private_syscalls() {
     assert_eq!(private_call(PRIVATE_FREE), errno_retval(LinuxError::ENOSYS));
 }
 
+/// `agent_ctl` is the only assigned private number; every other slot in the
+/// range, including the ones the per-operation ABI used to occupy, is free.
+#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+#[def_test(user, serial)]
+fn retired_private_numbers_report_enosys() {
+    for sysno in 245..=255 {
+        assert_eq!(private_call(sysno), errno_retval(LinuxError::ENOSYS), "slot {sysno}");
+    }
+}
+
+/// Issues `agent_ctl(cmd, attr, size)` and returns the retval.
+#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+fn agent_ctl_call(cmd: usize, attr: usize, size: usize) -> usize {
+    let mut uctx = UserContext::new(0, 0x8000usize.into(), 0);
+    uctx.set_sysno(244);
+    uctx.set_arg0(cmd);
+    uctx.set_arg1(attr);
+    uctx.set_arg2(size);
+    ::core::assert_eq!(handle_syscall(&mut uctx), UserThreadRuntimeAction::Continue);
+    uctx.retval()
+}
+
+/// The argument block follows the extensible-struct rules: whole `u64` words,
+/// a minimum per command, zero beyond what the kernel knows, at most a page.
+#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+#[def_test(user, serial)]
+fn agent_ctl_validates_the_argument_block() {
+    use unittest_support::TestUserArray;
+
+    const AUDIT: usize = 6;
+    // `AUDIT` into a small real buffer: a null buffer is EFAULT even at length
+    // zero, which would hide the size checks this test is about.
+    let out = TestUserArray::<u8, 64>::from_array([0u8; 64]).unwrap();
+    let mut words = [0u64; 16];
+    words[0] = out.as_user_ptr() as u64;
+    words[1] = 64;
+    let block = TestUserArray::<u64, 16>::from_array(words).unwrap();
+    let ptr = block.as_user_ptr() as usize;
+
+    // Unknown command: the syscall exists, the request does not.
+    assert_eq!(agent_ctl_call(99, ptr, 16), errno_retval(LinuxError::EINVAL));
+    // Not a whole number of words.
+    assert_eq!(agent_ctl_call(AUDIT, ptr, 12), errno_retval(LinuxError::EINVAL));
+    // Fewer fields than the command needs.
+    assert_eq!(agent_ctl_call(AUDIT, ptr, 8), errno_retval(LinuxError::EINVAL));
+    // More than a page.
+    assert_eq!(agent_ctl_call(AUDIT, ptr, 8192), errno_retval(LinuxError::E2BIG));
+    // A larger block whose unknown tail is zero is accepted.
+    assert!((agent_ctl_call(AUDIT, ptr, 128) as isize) >= 0);
+
+    // A nonzero byte past the known fields is a request this kernel cannot
+    // honour, so it is refused rather than ignored.
+    words[12] = 1;
+    let tainted = TestUserArray::<u64, 16>::from_array(words).unwrap();
+    assert_eq!(
+        agent_ctl_call(AUDIT, tainted.as_user_ptr() as usize, 128),
+        errno_retval(LinuxError::E2BIG)
+    );
+}
+
 /// A slot in the private range with no handler.
 ///
-/// Deliberately *not* `PRIVATE_BASE`: slots 244..=246 are assigned
-/// (`agent_task_create` and friends), and an assigned slot reports whatever its
-/// handler decides rather than `ENOSYS`. Testing "unimplemented reports ENOSYS"
-/// against an implemented slot would silently stop testing anything.
+/// Deliberately *not* `PRIVATE_BASE`: 244 is `agent_ctl`, and an assigned slot
+/// reports whatever its handler decides rather than `ENOSYS`. Testing
+/// "unimplemented reports ENOSYS" against an implemented slot would silently
+/// stop testing anything.
 #[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
 const PRIVATE_FREE: usize = 256;
 

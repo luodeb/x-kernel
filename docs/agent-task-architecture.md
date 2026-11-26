@@ -366,13 +366,13 @@ starting with this value"）。本仓库依赖的 `linux-raw-sys 0.11` **不导�
 —— 它只导出真实 syscall（aarch64 侧 323 个，其中 `__NR_recvmmsg = 243`、
 `__NR_wait4 = 260` 相邻），这恰好解释了为什么生成的 `Sysno` 表在 244 是空洞：
 范围基址不是 syscall，生成器不会输出它。因此 244 需要在本仓库自行定义并注明
-出处。私有 syscall 从 244 起分配：
+出处。
 
-| 编号 | 名称 | 阶段 |
-|------|------|------|
-| 244 | `agent_task_create` | Phase 1 |
-| 245 | `agent_fork` | Phase 1 |
-| 246 | `agent_task_inspect` | Phase 2 |
+**现状（2026-11-23 修订）**：最初每个操作各占一个号，12 个操作用满了 244–255。现在收拢为
+**一个**号：244 = `agent_ctl(cmd, attr, size)`，形同 `bpf(2)`。`cmd` 在寄存器里，seccomp
+仍可按操作过滤；`attr` 是若干 `u64` 字段，按 `clone3`/`openat2` 的可扩展结构体规则处理
+（短块缺省为零，长块未知部分必须为零，否则 `E2BIG`）。新操作只加命令，不再占号；
+245–259 全部空出。命令表见 `core/ksyscall/docs/design.md`。
 
 **不取 260 以上的号**：那是 Linux 通用表正在增长的区间，占用会与未来的 Linux
 syscall 冲突；244–259 则是 Linux 明确留给"别人"的。
@@ -557,6 +557,21 @@ exec enforcement: all expectations hold
 | 尚不存在的路径 | `Entry { sb, parent_ino, name }` | 该父目录 inode + 该名字 |
 
 此后裁决只比较 inode，不再比较字符串。
+
+**"入口只有一个"只对读写内容成立。** 删除、改名、硬链接、软链接、建目录、`mknod`、
+`chmod`、`chown`、`utimes`、`setxattr` 和按名字的 `truncate(2)` 都不经过 open。
+只拦 open 时，一个连 `/etc` 都打不开的任务仍然能 `rm /etc/passwd`，而且工作区外
+没有暂存区，改动直接落盘（2026-11-23 在 QEMU 里实测复现）。所以 kvfs 给每类变更
+各开一个钩子，规则照 Landlock：
+
+| 变更 | 需要 |
+|---|---|
+| 新建、删除一个条目 | 覆盖该条目的 `fs.write`（写的是父目录） |
+| 改名 | 两端都要 `fs.write`，并且不能扩权：目标处任何 `fs.read`/`fs.write` 授权，源处必须已经有 |
+| 硬链接 | 新条目要 `fs.write`，同样不能扩权 |
+| 改属性（mode、属主、时间、按名截断、xattr） | 覆盖对象本身的 `fs.write` |
+
+撤销之后这些变更一律拒绝，并写进审计。
 
 **这个差别可以证伪，而且我在 guest 里证了**（`agent-task-demo --kernel-read`）：
 
@@ -1272,7 +1287,7 @@ ELF，无需 C 交叉工具链。
 
 - `fs/transaction` 提供事务对象、状态机和后端契约；
 - `fs/overlay` 提供 base/current 双 memfs 快照、逐文件发布和冲突检查回滚；
-- 私有 ABI 253–255 提供 create/read/ctl，txn fd 绑定 controller task id；
+- `agent_ctl` 的 `TXN_CREATE`/`TXN_READ`/`TXN_CTL` 命令提供 create/read/ctl，txn fd 绑定 controller task id；
 - 这仍不是跨读者原子、崩溃持久的事务。copy-up 和 ext4/JBD2 后端尚未完成。
 
 ---

@@ -11,17 +11,22 @@ use std::{
 
 use crate::protocol::RpcError;
 
-const AGENT_TASK_CREATE: usize = 244;
-const AGENT_TASK_STATUS: usize = 246;
+/// The one private syscall, `agent_ctl(cmd, attr, size)`; the constants
+/// around it are its commands, and arguments travel as a block of `u64`s.
 #[cfg(target_arch = "aarch64")]
-const AGENT_TASK_IMAGE_ID: usize = 247;
-const AGENT_FORK: usize = 248;
-const AGENT_TASK_AUDIT: usize = 250;
-const AGENT_TASK_END: usize = 252;
+const SYS_AGENT_CTL: libc::c_long = 244;
+const AGENT_TASK_CREATE: usize = 0;
+const AGENT_TASK_STATUS: usize = 2;
 #[cfg(target_arch = "aarch64")]
-const AGENT_TXN_CREATE: usize = 253;
-const AGENT_TXN_CTL: usize = 254;
-const AGENT_TXN_READ: usize = 255;
+const AGENT_TASK_IMAGE_ID: usize = 3;
+const AGENT_FORK: usize = 4;
+const AGENT_TASK_AUDIT: usize = 6;
+const AGENT_TASK_REVOKE: usize = 7;
+const AGENT_TASK_END: usize = 8;
+#[cfg(target_arch = "aarch64")]
+const AGENT_TXN_CREATE: usize = 9;
+const AGENT_TXN_CTL: usize = 10;
+const AGENT_TXN_READ: usize = 11;
 const TXN_SEAL: usize = 0;
 const TXN_COMMIT: usize = 1;
 const TXN_ABORT: usize = 2;
@@ -125,6 +130,15 @@ pub fn end_task(task: &Fd) -> Result<(), RpcError> {
     private3(AGENT_TASK_END, task.raw(), 0, 0).map(|_| ())
 }
 
+/// Withdraws every grant of the task without killing its processes.
+///
+/// The kernel also withdraws authority already held through descriptors and
+/// shared mappings the task opened, so the worker's next use fails even on
+/// objects it reached before the call.
+pub fn revoke_task(task: &Fd) -> Result<(), RpcError> {
+    private3(AGENT_TASK_REVOKE, task.raw(), 0, 0).map(|_| ())
+}
+
 pub fn seal(transaction: &Fd) -> Result<(), RpcError> {
     transaction_control(transaction, TXN_SEAL, 0)
 }
@@ -166,7 +180,7 @@ pub fn audit() -> Result<String, RpcError> {
 }
 
 pub fn task_id(task: &Fd) -> Result<u64, RpcError> {
-    let status = read_task_status(task)?;
+    let status = task_status(task)?;
     parse_u64_field(&status, "id")
 }
 
@@ -181,6 +195,18 @@ pub fn transaction_status(transaction: &Fd) -> Result<String, RpcError> {
 
 pub fn transaction_manifest(transaction: &Fd) -> Result<String, RpcError> {
     read_transaction_text(transaction, TXN_DIFF)
+}
+
+/// Keeps the audit records whose acting task is `task_id`.
+///
+/// The ring is global; a session must only see what its own task did.
+pub fn audit_entries_for(audit: &str, task_id: u64) -> Vec<String> {
+    let actor = format!("task={task_id}");
+    audit
+        .lines()
+        .filter(|line| line.split_whitespace().nth(1) == Some(actor.as_str()))
+        .map(str::to_string)
+        .collect()
 }
 
 pub fn parse_u64_field(text: &str, field: &str) -> Result<u64, RpcError> {
@@ -215,7 +241,8 @@ fn image_identity(path: &Path) -> Result<String, RpcError> {
     }
 }
 
-fn read_task_status(task: &Fd) -> Result<String, RpcError> {
+/// The kernel's own description of the task: grants, budget, usage and state.
+pub fn task_status(task: &Fd) -> Result<String, RpcError> {
     read_with_buffer(|buffer, length| {
         private3(AGENT_TASK_STATUS, task.raw(), buffer as usize, length)
     })
@@ -270,8 +297,17 @@ fn read_with_buffer(
 fn private3(number: usize, a0: usize, a1: usize, a2: usize) -> Result<isize, RpcError> {
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: arguments are scalar values or pointers valid for this syscall.
-        check(unsafe { libc::syscall(number as libc::c_long, a0, a1, a2) } as isize)
+        let attr = [a0 as u64, a1 as u64, a2 as u64];
+        // SAFETY: `attr` outlives the call; its words are scalars or pointers
+        // valid for this command.
+        check(unsafe {
+            libc::syscall(
+                SYS_AGENT_CTL,
+                number,
+                attr.as_ptr(),
+                std::mem::size_of_val(&attr),
+            )
+        } as isize)
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -290,8 +326,17 @@ fn private5(
 ) -> Result<isize, RpcError> {
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: arguments are scalar values or pointers valid for this syscall.
-        check(unsafe { libc::syscall(number as libc::c_long, a0, a1, a2, a3, a4) } as isize)
+        let attr = [a0 as u64, a1 as u64, a2 as u64, a3 as u64, a4 as u64];
+        // SAFETY: `attr` outlives the call; its words are scalars or pointers
+        // valid for this command.
+        check(unsafe {
+            libc::syscall(
+                SYS_AGENT_CTL,
+                number,
+                attr.as_ptr(),
+                std::mem::size_of_val(&attr),
+            )
+        } as isize)
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -329,6 +374,18 @@ mod tests {
             .err()
             .expect("control characters must be rejected");
         assert_eq!(error.code, -32602);
+    }
+
+    #[test]
+    fn audit_entries_are_filtered_by_acting_task() {
+        let audit = "1 task=0 uid=0 agent=0 derive 7 allow\n\
+                     2 task=7 uid=0 agent=1 open c0 deny\n\
+                     3 task=17 uid=0 agent=1 open c0 deny\n\
+                     4 task=7 uid=0 agent=1 revoke 0 allow\n";
+        let entries = audit_entries_for(audit, 7);
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].contains("open c0 deny"));
+        assert!(entries[1].contains("revoke"));
     }
 
     #[test]

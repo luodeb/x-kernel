@@ -555,22 +555,50 @@ Two properties matter when reviewing changes here:
   report `ENOSYS` before seccomp, so this path does not change their behaviour.
   Unifying the two orders is tracked separately.
 
-### Numbering
+### One number: `agent_ctl`
 
-| number | call | arguments | returns |
-|--------|------|-----------|---------|
-| 244 | `agent_task_create` | `const char *spec, const char *agent, uint64_t ns_flags` | task fd |
-| 245 | `agent_task_enter` | `int fd` | `0` |
-| 246 | `agent_task_status` | `int fd, char *buf, size_t len` | untruncated length |
-| 247 | `agent_task_image_id` | `int fd, char *buf, size_t len` | untruncated length |
-| 248 | `agent_fork` | `int fd` | child pid in the parent, `0` in the child |
-| 249 | `agent_task_self` | `char *buf, size_t len` | untruncated length |
-| 250 | `agent_task_audit` | `char *buf, size_t len` | untruncated length |
-| 251 | `agent_task_revoke` | `int fd` | `0` |
-| 252 | `agent_task_end` | `int fd` | processes targeted by the kill |
+Only **244** is assigned: `long agent_ctl(uint32_t cmd, const void *attr,
+size_t size)`. Every Agent Task operation is a *command* of it, the shape of
+`bpf(2)`. The per-operation numbers this replaced (244–255, one per call) ran
+out of room after twelve operations; a command space does not.
 
-Unused slots report `ENOSYS`, so a caller can probe for support without
-confusing "not implemented" with "denied".
+- `cmd` (arg0) selects the operation. It is a register value, so a seccomp
+  filter can still allow or deny one operation (`ld [16]` on `args[0]`)
+  instead of the whole facility.
+- `attr` (arg1) points to an argument block of little-endian `u64` words, one
+  per field, in the order the table below lists them. Pointers and file
+  descriptors are widened to a word; a descriptor word must fit an `i32`
+  (`EBADF` otherwise).
+- `size` (arg2) is the block length in bytes and must be a multiple of 8.
+
+The block follows the extensible-struct rules `clone3`, `openat2` and
+`sched_setattr` use: a shorter block (down to the command's minimum) reads the
+missing fields as zero, and a longer block is accepted only when every byte
+past the fields this kernel knows is zero (`E2BIG` otherwise, and for any size
+above one page). A new field is therefore an ABI-compatible addition, and a new
+operation is a new command, never a new number.
+
+| cmd | name | fields (min) | returns |
+|-----|------|--------------|---------|
+| 0 | `TASK_CREATE` | spec ptr, agent ptr (0 = none), ns flags (1) | task fd |
+| 1 | `TASK_ENTER` | task fd (1) | `0` |
+| 2 | `TASK_STATUS` | task fd, buf, len (3) | untruncated length |
+| 3 | `IMAGE_ID` | fd, buf, len (3) | untruncated length |
+| 4 | `TASK_FORK` | task fd (1) | child pid in the parent, `0` in the child |
+| 5 | `TASK_SELF` | buf, len (2) | untruncated length |
+| 6 | `AUDIT` | buf, len (2) | untruncated length |
+| 7 | `TASK_REVOKE` | task fd (1) | `0` |
+| 8 | `TASK_END` | task fd (1) | processes targeted by the kill |
+| 9 | `TXN_CREATE` | task fd, root dir fd, flags (2) | txn fd |
+| 10 | `TXN_CTL` | txn fd, op, arg (2) | `0` |
+| 11 | `TXN_READ` | txn fd, kind, offset, buf, len (5) | untruncated length |
+
+An unknown command is `EINVAL` (the syscall exists, the request does not);
+every other number in `245..=259` is `ENOSYS`, so a caller can still probe for
+the facility without confusing "not implemented" with "denied".
+
+The text below names operations by their former call names
+(`agent_task_create` = `TASK_CREATE`, and so on); the semantics did not change.
 
 `spec` is a NUL-terminated text blob, one capability per line
 (`fs.read /work`, `fs.write /work`, `fs.exec sha256:...`, `net.connect host:port`,

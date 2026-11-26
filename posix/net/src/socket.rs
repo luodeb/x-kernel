@@ -71,6 +71,10 @@ pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> KResult<isize> {
         return Err(KError::from(LinuxError::EPROTONOSUPPORT));
     }
 
+    // A restricted agent task may only hold sockets whose outbound paths are
+    // judged against its grants: TCP/UDP over IPv4, and Unix sockets.
+    kprocess::agent_task::check_socket(domain, ty)?;
+
     let cred = kprocess::current_cred();
     // Create the appropriate socket type based on domain and type
     let socket = match (domain, ty) {
@@ -201,6 +205,10 @@ pub fn sys_connect(fd: i32, addr: UserConstPtr<sockaddr>, addrlen: u32) -> KResu
     } else {
         SocketAddrEx::read_from_user(addr, addrlen)?
     };
+    // Inet and Unix connects are authorised against the task's grants
+    // (`net.connect`, or the socket file / binder scope); a restricted task
+    // cannot create netlink or vsock sockets at all.
+    let judged = matches!(addr, SocketAddrEx::Ip(_) | SocketAddrEx::Unix(_));
     socket.connect_with_cred(
         addr,
         ConnectOptions {
@@ -208,6 +216,10 @@ pub fn sys_connect(fd: i32, addr: UserConstPtr<sockaddr>, addrlen: u32) -> KResu
         },
         &kprocess::current_cred(),
     )?;
+    // Stamp it so revoking the task also cuts the established flow.
+    if judged && let Some(authority) = kprocess::agent_task::current_authority() {
+        file.bind_authority(authority);
+    }
 
     Ok(0)
 }

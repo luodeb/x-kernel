@@ -203,6 +203,58 @@ inverted: kvfs does not depend on bpf/cgroup, and policy callbacks run after
 the registry read lock is released. With no policy registered, device access
 is unrestricted; a denial answers `VfsError::OperationNotPermitted` (`EPERM`).
 
+### Open-access policy and descriptor authority (reverse injection)
+
+kvfs defines `OpenAccessPolicy` and `Authority` in `src/access_policy.rs`;
+`kprocess` implements both for Agent Tasks and registers the policy at boot
+(`register_open_access_policy`). kvfs never names the task type.
+
+- `check_create(parent, name)` runs in `lookup_open` **before** `O_CREAT`
+  creates the entry, outside the parent's namespace lock. It must run there:
+  `check_open` only sees the resolved object, and a refusal after creation
+  would fail the open but leave the empty file behind. A concurrent creator
+  can make the check unnecessary (the entry turns out to exist), never
+  insufficient. The default implementation permits.
+- `check_open(path, access)` runs in `VfsFileBuilder::vfs_open` on the resolved
+  path, in the same call that binds the descriptor; `O_PATH` is exempt.
+- Changes that never open anything have their own hooks, so a policy that
+  refuses every open still governs them. Each runs on the resolved parent and
+  final name (or the resolved object), outside the parent's namespace lock,
+  like Linux's `security_path_*` hooks:
+  - `check_create(parent, name)` also runs in `Filename::mkdir_at_entry`,
+    `mknod_at_entry` and `symlink_at_entry`;
+  - `check_link(source, parent, name)` runs in `Filename::link_at_entry`;
+  - `check_remove(parent, name)` runs in `Path::unlink_with_pathname_tracked`
+    and `Path::rmdir_tracked`;
+  - `check_move(from_parent, from_name, to_parent, to_name)` runs in
+    `Path::rename_tracked`, twice (once per direction) for `RENAME_EXCHANGE`;
+  - `check_setattr(path)` runs in `Path::chmod`, `chown`, `set_times`,
+    `truncate` (the by-name `truncate(2)`; `ftruncate(2)` and `O_TRUNC` use
+    `truncate_opened` and rely on the open), `set_xattr` and `remove_xattr`.
+
+  Errors that Linux reports before its `security_path_*` hook come first:
+  creating or linking onto an existing name answers `EEXIST`; removing or
+  renaming answers `EROFS` on a read-only mount and then `ENOENT` for a
+  missing name, whatever the policy says. `mkdir -p`,
+  Rust's `create_dir_all` and `rm -f` depend on exactly that ordering.
+
+  Kernel-internal callers of these `Path` methods (the koverlay snapshot and
+  commit, for instance) run in a task the policy treats as unrestricted, so
+  the hooks cost them a policy lookup and nothing else.
+- A permitted open returns the `Authority` that granted it. The builder stores
+  it on the open file description (`VfsFile::authority`, write-once), so `dup`
+  and inherited copies share it. `Files::get_file` (kresources) calls
+  `check_authority()` on every descriptor use, and the shared-file fault path
+  in `filemap` re-checks it, so withdrawing the authority reaches objects that
+  were acquired before the withdrawal. `authority_withdrawn()` is the
+  non-recording variant for bookkeeping.
+- `AddressSpace::zap_mappings` drops every page-table entry of the file's
+  shared mappings in all address spaces (VMAs and page cache stay); the next
+  access faults and meets the re-check. kprocess calls it on revocation.
+
+With no policy registered, opens, namespace changes and attribute changes are
+unrestricted and no authority is stamped.
+
 ## 块设备文件尺寸与范围操作
 
 块设备有两类刻意分离的尺寸视图，与 Linux 一致：设备节点的

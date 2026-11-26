@@ -392,6 +392,12 @@ fn send_impl_resolved(
     } else {
         None
     };
+    // A datagram sent to an explicit address reaches that peer as surely as a
+    // connect would, so it needs the same `net.connect` grant. (Unix
+    // destinations are judged where the name is resolved.)
+    if let Some(SocketAddrEx::Ip(peer)) = &addr {
+        kprocess::agent_task::check_connect((peer.ip(), peer.port()))?;
+    }
 
     debug!("sys_send <= fd: {fd}, flags: {flags}, addr: {addr:?}");
 

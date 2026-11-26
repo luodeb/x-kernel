@@ -48,11 +48,82 @@ pub(crate) fn is_private(sysno: usize) -> bool {
     (PRIVATE_BASE..PRIVATE_BASE + PRIVATE_SLOTS).contains(&sysno)
 }
 
-/// Private syscall slots, relative to [`PRIVATE_BASE`].
+/// The single private syscall: `agent_ctl(cmd, attr, size)`.
 ///
-/// The numbering is local to this kernel: Linux reserves the range but defines
-/// nothing in it for `aarch64`/`loongarch64`, so there is no upstream number to
-/// match and no ABI to stay bug-compatible with.
+/// Every Agent Task operation is a **command** of this one number rather than a
+/// number of its own, the shape of `bpf(2)`:
+///
+/// - `cmd` (arg0) selects the operation. It travels in a register, so a
+///   seccomp filter can still allow or deny individual operations;
+/// - `attr` (arg1) points to the command's argument block: consecutive
+///   little-endian `u64` words, one per field, laid out per command below;
+/// - `size` (arg2) is the block's length in bytes, a multiple of 8.
+///
+/// The block is extensible the way `clone3`/`openat2`/`sched_setattr` blocks
+/// are: a caller built against fewer fields passes a smaller `size` and the
+/// missing fields read as zero; a caller built against more fields than this
+/// kernel knows passes a larger `size`, and the call fails with `E2BIG` unless
+/// every unknown byte is zero. New operations are new commands, never new
+/// numbers, so the rest of the reserved range stays free.
+///
+/// Handles are file descriptors: a task fd from `TASK_CREATE`, a transaction
+/// fd from `TXN_CREATE`. Return values are unchanged from the per-number ABI
+/// this replaces: a new fd, `0`, or the untruncated length of copied-out text.
+#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+pub(crate) const AGENT_CTL: usize = PRIVATE_BASE;
+
+/// Fields an argument block may carry in this kernel; larger blocks must be
+/// zero beyond this point.
+#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+const ATTR_WORDS: usize = 8;
+
+/// Upper bound on `size`, matching the one-page bound Linux puts on extensible
+/// argument structs.
+#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+const ATTR_SIZE_MAX: usize = 4096;
+
+/// Loads a command's argument block, requiring at least `min_words` fields.
+///
+/// # Errors
+///
+/// `EINVAL` for a size that is not a multiple of 8 or carries fewer than
+/// `min_words` fields; `E2BIG` for a size above one page or nonzero bytes past
+/// the fields this kernel knows; `EFAULT` for an unreadable block.
+#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+fn load_attr(attr: usize, size: usize, min_words: usize) -> kerrno::KResult<[u64; ATTR_WORDS]> {
+    use kerrno::KError;
+    use posix_types::UserConstPtr;
+
+    if !size.is_multiple_of(8) || size < min_words * 8 {
+        return Err(KError::InvalidInput);
+    }
+    if size > ATTR_SIZE_MAX {
+        return Err(KError::ArgumentListTooLong);
+    }
+    let mut words = [0u64; ATTR_WORDS];
+    if size == 0 {
+        return Ok(words);
+    }
+    let known = size.min(ATTR_WORDS * 8);
+    let bytes = UserConstPtr::<u8>::from(attr).load_vm_vec(known)?;
+    for (word, chunk) in words.iter_mut().zip(bytes.chunks_exact(8)) {
+        *word = u64::from_le_bytes(chunk.try_into().map_err(|_| KError::InvalidInput)?);
+    }
+    if size > known {
+        let tail = UserConstPtr::<u8>::from(attr + known).load_vm_vec(size - known)?;
+        if tail.iter().any(|&byte| byte != 0) {
+            return Err(KError::ArgumentListTooLong);
+        }
+    }
+    Ok(words)
+}
+
+/// Reads a descriptor field: a non-negative `i32` stored in a `u64` word.
+#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+fn fd_field(word: u64) -> kerrno::KResult<i32> {
+    i32::try_from(word).map_err(|_| kerrno::KError::BadFileDescriptor)
+}
+
 /// Ends the task: revoke it and kill every process it created.
 ///
 /// The difference from `agent_task_revoke` is ownership: revocation takes the
@@ -64,7 +135,7 @@ mod sys_agent_task_end {
     use kerrno::KResult;
     use kprocess::AgentTaskFd;
 
-    pub(super) const NR: usize = 8;
+    pub(super) const CMD: u64 = 8;
 
     pub(super) fn call(fd: i32) -> KResult<isize> {
         let file = kprocess::current_files().get_file(fd)?;
@@ -83,7 +154,7 @@ mod sys_agent_task_revoke {
     use kerrno::KResult;
     use kprocess::AgentTaskFd;
 
-    pub(super) const NR: usize = 7;
+    pub(super) const CMD: u64 = 7;
 
     pub(super) fn call(fd: i32) -> KResult<isize> {
         let file = kprocess::current_files().get_file(fd)?;
@@ -100,7 +171,7 @@ mod sys_agent_task_audit {
     use kerrno::{KError, KResult};
     use posix_types::UserPtr;
 
-    pub(super) const NR: usize = 6;
+    pub(super) const CMD: u64 = 6;
 
     pub(super) fn call(buf: *mut c_char, len: usize) -> KResult<isize> {
         let text = kprocess::agent_task::render_audit();
@@ -129,7 +200,7 @@ mod sys_agent_fork {
 
     use crate::task::clone::{CloneFlags, CloneRequest};
 
-    pub(super) const NR: usize = 4;
+    pub(super) const CMD: u64 = 4;
 
     pub(super) fn call(fd: i32, uctx: &UserContext) -> KResult<isize> {
         let file = kprocess::current_files().get_file(fd)?;
@@ -162,7 +233,7 @@ mod sys_agent_task_self {
     use kerrno::{KError, KResult};
     use posix_types::UserPtr;
 
-    pub(super) const NR: usize = 5;
+    pub(super) const CMD: u64 = 5;
 
     pub(super) fn call(buf: *mut c_char, len: usize) -> KResult<isize> {
         let text = kprocess::agent_task::describe_current()?;
@@ -188,7 +259,7 @@ mod sys_agent_task_image_id {
     use kerrno::{KError, KResult};
     use posix_types::UserPtr;
 
-    pub(super) const NR: usize = 3;
+    pub(super) const CMD: u64 = 3;
 
     pub(super) fn call(fd: i32, buf: *mut c_char, len: usize) -> KResult<isize> {
         let file = kprocess::current_files().get_file(fd)?;
@@ -211,7 +282,7 @@ mod sys_agent_task_create {
     use ktask::current;
     use kuaccess::vm_load_string;
 
-    pub(super) const NR: usize = 0;
+    pub(super) const CMD: u64 = 0;
 
     /// Derives a child task from the calling process's task and returns an fd.
     ///
@@ -304,7 +375,7 @@ mod sys_agent_task_enter {
     use kprocess::{AgentTaskFd, AsThread};
     use ktask::current;
 
-    pub(super) const NR: usize = 1;
+    pub(super) const CMD: u64 = 1;
 
     /// Installs the identity held by `fd` on the calling process.
     ///
@@ -329,7 +400,7 @@ mod sys_agent_task_status {
     use kprocess::AgentTaskFd;
     use posix_types::UserPtr;
 
-    pub(super) const NR: usize = 2;
+    pub(super) const CMD: u64 = 2;
 
     /// Copies a textual description of the task into `buf`, returning its
     /// length (possibly larger than `len`, in which case it was truncated).
@@ -355,7 +426,7 @@ mod sys_agent_txn_create {
     use ktask::current;
     use ktxn::AgentTxnFd;
 
-    pub(super) const NR: usize = 9;
+    pub(super) const CMD: u64 = 9;
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
     pub(super) fn call(task_fd: i32, root_fd: i32, flags: u64) -> KResult<isize> {
@@ -400,7 +471,7 @@ mod sys_agent_txn_ctl {
     use ktxn::AgentTxnFd;
     use posix_types::UserPtr;
 
-    pub(super) const NR: usize = 10;
+    pub(super) const CMD: u64 = 10;
     const SEAL: u64 = 0;
     const COMMIT: u64 = 1;
     const ABORT: u64 = 2;
@@ -438,7 +509,7 @@ mod sys_agent_txn_read {
     use ktxn::AgentTxnFd;
     use posix_types::UserPtr;
 
-    pub(super) const NR: usize = 11;
+    pub(super) const CMD: u64 = 11;
     const STATUS: u64 = 0;
     const DIFF_MANIFEST: u64 = 1;
 
@@ -474,6 +545,81 @@ mod sys_agent_txn_read {
     }
 }
 
+/// Routes one `agent_ctl` command to its handler.
+///
+/// Field layouts (`u64` words, in order) per command:
+///
+/// | cmd | name | fields | returns |
+/// |---|---|---|---|
+/// | 0 | `TASK_CREATE` | spec ptr, agent ptr (0 = none), ns flags | task fd |
+/// | 1 | `TASK_ENTER` | task fd | 0 |
+/// | 2 | `TASK_STATUS` | task fd, buf, len | text length |
+/// | 3 | `IMAGE_ID` | fd, buf, len | text length |
+/// | 4 | `TASK_FORK` | task fd | child pid / 0 |
+/// | 5 | `TASK_SELF` | buf, len | text length |
+/// | 6 | `AUDIT` | buf, len | text length |
+/// | 7 | `TASK_REVOKE` | task fd | 0 |
+/// | 8 | `TASK_END` | task fd | processes signalled |
+/// | 9 | `TXN_CREATE` | task fd, root dir fd, flags | txn fd |
+/// | 10 | `TXN_CTL` | txn fd, op, arg | 0 |
+/// | 11 | `TXN_READ` | txn fd, kind, offset, buf, len | text length |
+///
+/// An unknown command is `EINVAL`, as with `bpf(2)`: the syscall exists, the
+/// request does not.
+#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+fn agent_ctl(cmd: u64, attr: usize, size: usize, uctx: &UserContext) -> kerrno::KResult<isize> {
+    use core::ffi::c_char;
+
+    use kerrno::KError;
+
+    let words = |min| load_attr(attr, size, min);
+    match cmd {
+        sys_agent_task_create::CMD => {
+            let a = words(1)?;
+            sys_agent_task_create::call(a[0] as *const c_char, a[1] as *const c_char, a[2])
+        }
+        sys_agent_task_enter::CMD => sys_agent_task_enter::call(fd_field(words(1)?[0])?),
+        sys_agent_task_status::CMD => {
+            let a = words(3)?;
+            sys_agent_task_status::call(fd_field(a[0])?, a[1] as *mut c_char, a[2] as usize)
+        }
+        sys_agent_task_image_id::CMD => {
+            let a = words(3)?;
+            sys_agent_task_image_id::call(fd_field(a[0])?, a[1] as *mut c_char, a[2] as usize)
+        }
+        sys_agent_fork::CMD => sys_agent_fork::call(fd_field(words(1)?[0])?, uctx),
+        sys_agent_task_self::CMD => {
+            let a = words(2)?;
+            sys_agent_task_self::call(a[0] as *mut c_char, a[1] as usize)
+        }
+        sys_agent_task_audit::CMD => {
+            let a = words(2)?;
+            sys_agent_task_audit::call(a[0] as *mut c_char, a[1] as usize)
+        }
+        sys_agent_task_revoke::CMD => sys_agent_task_revoke::call(fd_field(words(1)?[0])?),
+        sys_agent_task_end::CMD => sys_agent_task_end::call(fd_field(words(1)?[0])?),
+        sys_agent_txn_create::CMD => {
+            let a = words(2)?;
+            sys_agent_txn_create::call(fd_field(a[0])?, fd_field(a[1])?, a[2])
+        }
+        sys_agent_txn_ctl::CMD => {
+            let a = words(2)?;
+            sys_agent_txn_ctl::call(fd_field(a[0])?, a[1], a[2] as usize)
+        }
+        sys_agent_txn_read::CMD => {
+            let a = words(5)?;
+            sys_agent_txn_read::call(
+                fd_field(a[0])?,
+                a[1],
+                a[2],
+                a[3] as *mut c_char,
+                a[4] as usize,
+            )
+        }
+        _ => Err(KError::InvalidInput),
+    }
+}
+
 /// Dispatches a private syscall, or returns `None` when `uctx` carries an
 /// ordinary Linux syscall number.
 ///
@@ -493,50 +639,12 @@ pub(crate) fn dispatch(uctx: &mut UserContext) -> Option<UserThreadRuntimeAction
             return Some(action);
         }
 
-        let result = match uctx.sysno() - PRIVATE_BASE {
-            sys_agent_task_create::NR => sys_agent_task_create::call(
-                uctx.arg0() as *const core::ffi::c_char,
-                uctx.arg1() as *const core::ffi::c_char,
-                uctx.arg2() as u64,
-            ),
-            sys_agent_txn_create::NR => sys_agent_txn_create::call(
-                uctx.arg0() as i32,
-                uctx.arg1() as i32,
-                uctx.arg2() as u64,
-            ),
-            sys_agent_txn_ctl::NR => {
-                sys_agent_txn_ctl::call(uctx.arg0() as i32, uctx.arg1() as u64, uctx.arg2())
-            }
-            sys_agent_txn_read::NR => sys_agent_txn_read::call(
-                uctx.arg0() as i32,
-                uctx.arg1() as u64,
-                uctx.arg2() as u64,
-                uctx.arg3() as *mut core::ffi::c_char,
-                uctx.arg4(),
-            ),
-            sys_agent_task_enter::NR => sys_agent_task_enter::call(uctx.arg0() as i32),
-            sys_agent_fork::NR => sys_agent_fork::call(uctx.arg0() as i32, uctx),
-            sys_agent_task_revoke::NR => sys_agent_task_revoke::call(uctx.arg0() as i32),
-            sys_agent_task_end::NR => sys_agent_task_end::call(uctx.arg0() as i32),
-            sys_agent_task_audit::NR => {
-                sys_agent_task_audit::call(uctx.arg0() as *mut core::ffi::c_char, uctx.arg1())
-            }
-            sys_agent_task_self::NR => {
-                sys_agent_task_self::call(uctx.arg0() as *mut core::ffi::c_char, uctx.arg1())
-            }
-            sys_agent_task_image_id::NR => sys_agent_task_image_id::call(
-                uctx.arg0() as i32,
-                uctx.arg1() as *mut core::ffi::c_char,
-                uctx.arg2(),
-            ),
-            sys_agent_task_status::NR => sys_agent_task_status::call(
-                uctx.arg0() as i32,
-                uctx.arg1() as *mut core::ffi::c_char,
-                uctx.arg2(),
-            ),
-            // An unimplemented slot reports `ENOSYS` instead of pretending to
-            // succeed, so a caller can probe for support.
-            _ => Err(kerrno::KError::Unsupported),
+        let result = if uctx.sysno() == AGENT_CTL {
+            agent_ctl(uctx.arg0() as u64, uctx.arg1(), uctx.arg2(), uctx)
+        } else {
+            // The rest of the reserved range is unassigned: `ENOSYS`, so a
+            // caller can probe for support instead of being told it worked.
+            Err(kerrno::KError::Unsupported)
         };
         match result {
             Ok(value) => uctx.set_retval(value as _),

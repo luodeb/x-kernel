@@ -564,6 +564,8 @@ pub struct VfsFileBuilder {
     /// lock. The created dentry's own location is mutable afterwards, so event
     /// attribution must use this snapshot, not a later read.
     created_under: Option<(Arc<VfsInode>, String)>,
+    /// Authority the open policy granted this open under; see [`crate::Authority`].
+    authority: Option<Arc<dyn crate::Authority>>,
 }
 
 impl VfsFileBuilder {
@@ -580,6 +582,7 @@ impl VfsFileBuilder {
             position: 0,
             pipe_generation: 0,
             created_under: None,
+            authority: None,
         }
     }
 
@@ -681,7 +684,7 @@ impl VfsFileBuilder {
         // The policy sees the resolved path, in the same call that binds the
         // descriptor to it. There is no second resolution between the decision
         // and the object it applies to.
-        crate::access_policy::check_builder_open(&self, &path)?;
+        self.authority = crate::access_policy::check_builder_open(&self, &path)?;
         self.bind_location(FileLocation::from_path(path));
         self.do_dentry_open()
     }
@@ -817,6 +820,7 @@ impl VfsFileBuilder {
             position,
             pipe_generation,
             created_under,
+            authority,
         } = self;
 
         let operations = operations.ok_or(VfsError::InvalidInput)?;
@@ -838,6 +842,10 @@ impl VfsFileBuilder {
             filesystem_error_cursor: Mutex::new(filesystem_error_cursor),
             pipe_generation,
             created_under,
+            authority: match authority {
+                Some(authority) => klazy::Once::initialized(authority),
+                None => klazy::Once::new(),
+            },
         }))
     }
 }
@@ -861,9 +869,59 @@ pub struct VfsFile {
     /// Where and under what name the open that produced this file created its
     /// entry; `None` unless that open actually created it.
     created_under: Option<(Arc<VfsInode>, String)>,
+    /// Authority this open file was obtained under, set at most once: at open
+    /// for policy-checked opens, or by the owner of a later check (`connect`).
+    /// Unset means "obtained without a restricted grant"; nothing to re-check.
+    authority: klazy::Once<Arc<dyn crate::Authority>>,
 }
 
 impl VfsFile {
+    /// Stamps the authority this file is now being used under.
+    ///
+    /// For objects whose authorizing check happens after the file exists, such
+    /// as a socket that is connected later. The first stamp wins: authority
+    /// can be narrowed by revocation, never swapped for a different grant.
+    pub fn bind_authority(&self, authority: Arc<dyn crate::Authority>) {
+        self.authority.call_once(|| authority);
+    }
+
+    /// Whether this file was obtained under a restricted grant.
+    pub fn has_authority(&self) -> bool {
+        self.authority.get().is_some()
+    }
+
+    /// Whether the granting authority is withdrawn, without recording a use.
+    ///
+    /// For bookkeeping that inspects a file rather than using it, such as
+    /// finding the mappings a revocation has to reach.
+    pub fn authority_withdrawn(&self) -> bool {
+        self.authority
+            .get()
+            .is_some_and(|authority| authority.is_withdrawn())
+    }
+
+    /// Fails when the authority this file was obtained under is withdrawn.
+    ///
+    /// Unstamped files pay one atomic load.
+    ///
+    /// # Errors
+    ///
+    /// `KError::PermissionDenied` after the granting authority is revoked.
+    pub fn check_authority(&self) -> KResult<()> {
+        match self.authority.get() {
+            Some(authority) if authority.is_withdrawn() => {
+                let dentry = self.location.path().dentry();
+                authority.note_denied_use(if dentry.is_negative() {
+                    0
+                } else {
+                    dentry.inode()
+                });
+                Err(kerrno::KError::PermissionDenied)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Returns the credentials captured when this file was opened.
     pub fn cred(&self) -> &Arc<Cred> {
         &self.cred

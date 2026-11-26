@@ -716,6 +716,11 @@ impl<'a> Nameidata<'a> {
         if !flags.will_create() {
             return Err(VfsError::NotFound);
         }
+        // Before the entry exists and outside the parent's namespace lock: the
+        // policy may resolve paths, and a refusal after creation would leave
+        // the empty file behind. A concurrent creator can make this check
+        // unnecessary (the entry turns out to exist), never insufficient.
+        crate::access_policy::check_create_access(&self.path, name)?;
 
         match dir.lookup_or_create_with(name, flags.is_exclusive_create(), |candidate| {
             self.path.vfs_create(
@@ -944,6 +949,9 @@ impl Filename {
             .parent_at(root, base, LookupIntent::Open, cred)?
             .into_create()?;
         let name = last.as_str();
+        // Before the entry exists, as for `O_CREAT` in `lookup_open`.
+        refuse_existing(&parent, name)?;
+        crate::access_policy::check_create_access(&parent, name)?;
 
         let path = parent
             .dentry()
@@ -1005,6 +1013,9 @@ impl Filename {
             .parent_at(root, base, LookupIntent::Open, cred)?
             .into_create()?;
         let name = last.as_str();
+        // Before the entry exists, as for `O_CREAT` in `lookup_open`.
+        refuse_existing(&parent, name)?;
+        crate::access_policy::check_create_access(&parent, name)?;
         let device = if matches!(node_type, NodeType::CharacterDevice | NodeType::BlockDevice) {
             device
         } else {
@@ -1064,6 +1075,9 @@ impl Filename {
             .parent_at(root, base, LookupIntent::Open, cred)?
             .into_create()?;
         let name = last.as_str();
+        // Before the entry exists, as for `O_CREAT` in `lookup_open`.
+        refuse_existing(&parent, name)?;
+        crate::access_policy::check_create_access(&parent, name)?;
 
         let path = parent
             .dentry()
@@ -1107,6 +1121,9 @@ impl Filename {
             .parent_at(root, base, LookupIntent::Open, cred)?
             .into_create()?;
         let name = last.as_str();
+        // Before the entry exists, as for `O_CREAT` in `lookup_open`.
+        refuse_existing(&parent, name)?;
+        crate::access_policy::check_link_access(source, &parent, name)?;
 
         let path = parent
             .dentry()
@@ -1183,6 +1200,23 @@ impl Filename {
     /// Reads the display target of this symlink or magic link.
     pub fn readlink_at(&self, root: &Path, base: &Path, cred: &Cred) -> VfsResult<String> {
         Nameidata::readlink(root, base, self, cred)
+    }
+}
+
+/// Answers `EEXIST` for a creation whose final name is already taken, before
+/// the access policy is consulted.
+///
+/// Linux resolves the final component in `filename_create()` before any
+/// `security_path_*` hook runs, so creating an existing name fails with
+/// `EEXIST` whatever the policy would say. Callers rely on that ordering:
+/// `mkdir -p` and Rust's `create_dir_all` treat `EEXIST` on an existing
+/// directory as success and any other error as failure. The locked creation
+/// that follows still detects a name that appears after this lookup.
+fn refuse_existing(parent: &Path, name: &str) -> VfsResult<()> {
+    match parent.dentry().as_dir()?.lookup(name) {
+        Ok(_) => Err(VfsError::AlreadyExists),
+        Err(err) if err.canonicalize() == VfsError::NotFound => Ok(()),
+        Err(err) => Err(err),
     }
 }
 

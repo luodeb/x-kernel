@@ -1264,6 +1264,7 @@ impl Path {
 
     /// Changes this inode's owner after applying Linux chown/chgrp authorization.
     pub fn chown(&self, uid: Option<u32>, gid: Option<u32>, cred: &Cred) -> VfsResult<()> {
+        crate::access_policy::check_setattr_access(self)?;
         let _write_guard = self.lock_writable_mount()?;
         let metadata = self.metadata();
         let is_owner = cred.fsuid() == metadata.uid;
@@ -1301,6 +1302,7 @@ impl Path {
 
     /// Changes this inode's permission bits after applying Linux chmod authorization.
     pub fn chmod(&self, mut mode: NodePermission, cred: &Cred) -> VfsResult<()> {
+        crate::access_policy::check_setattr_access(self)?;
         let _write_guard = self.lock_writable_mount()?;
         let metadata = self.metadata();
         if cred.fsuid() != metadata.uid && !cred.has_cap_fowner() {
@@ -1328,6 +1330,7 @@ impl Path {
         if atime.is_none() && mtime.is_none() {
             return Ok(());
         }
+        crate::access_policy::check_setattr_access(self)?;
 
         let _write_guard = self.lock_writable_mount()?;
         let metadata = self.metadata();
@@ -1624,6 +1627,16 @@ impl Path {
             return Err(VfsError::CrossesDevices);
         }
         let _write_guard = self.lock_writable_mount()?;
+        // Outside the namespace lock: the policy may resolve paths. As in
+        // Linux, `EROFS` comes first, then `ENOENT` for a missing source.
+        self.dentry.as_dir()?.lookup(old_name)?;
+        crate::access_policy::check_move_access(
+            self,
+            old_name,
+            new_dir,
+            new_name,
+            flags.contains(RenameFlags::EXCHANGE),
+        )?;
 
         // The identities the event sources need are captured here, inside the
         // callback the rename runs under its namespace lock, from the very
@@ -1701,6 +1714,12 @@ impl Path {
         cred: &Cred,
     ) -> VfsResult<Option<RemovedEntry>> {
         let _write_guard = self.lock_writable_mount()?;
+        // Outside the namespace lock: the policy may resolve paths. The order
+        // is Linux's: `EROFS` from the mount, then `ENOENT` from the final
+        // lookup (so `rm -f` keeps ignoring a missing name), then the
+        // `security_path_*` hook.
+        self.dentry.as_dir()?.lookup(name)?;
+        crate::access_policy::check_remove_access(self, name)?;
         // Captured under the namespace lock, from the dentry the removal
         // actually unlinks -- the event identity must describe that object,
         // not whatever a separate lookup saw before the lock was taken.
@@ -1747,6 +1766,12 @@ impl Path {
     /// Removes a directory like `Mount::rmdir` and reports the victim.
     pub fn rmdir_tracked(&self, name: &str, cred: &Cred) -> VfsResult<Option<RemovedEntry>> {
         let _write_guard = self.lock_writable_mount()?;
+        // Outside the namespace lock: the policy may resolve paths. The order
+        // is Linux's: `EROFS` from the mount, then `ENOENT` from the final
+        // lookup (so `rm -f` keeps ignoring a missing name), then the
+        // `security_path_*` hook.
+        self.dentry.as_dir()?.lookup(name)?;
+        crate::access_policy::check_remove_access(self, name)?;
         let mut removed = None;
         self.dentry.as_dir()?.rmdir_with(name, |victim| {
             self.may_modify_directory(cred)?;
@@ -1906,7 +1931,13 @@ impl Path {
     }
 
     /// Changes a regular file length through the VFS truncate path.
+    ///
+    /// This is `truncate(2)`, which changes a file through its name alone. A
+    /// descriptor's `ftruncate(2)` and `O_TRUNC` go through
+    /// [`Self::truncate_opened`] instead: their write access was already
+    /// judged when the file was opened.
     pub fn truncate(&self, len: u64, cred: &Cred) -> VfsResult<()> {
+        crate::access_policy::check_setattr_access(self)?;
         self.permission(Permission::MAY_WRITE, cred)?;
         self.truncate_opened(len)
     }

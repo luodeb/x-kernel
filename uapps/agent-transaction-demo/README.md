@@ -45,7 +45,7 @@ agent-transaction-demo --kernel-transaction
 
 ## 内核暂存后端
 
-`--kernel-transaction` 使用私有 ABI 244/248/252/253/254/255：
+`--kernel-transaction` 使用私有 syscall `agent_ctl`（244）的命令 `TASK_CREATE`、`TASK_FORK`、`TASK_END`、`TXN_CREATE`、`TXN_CTL`、`TXN_READ`：
 
 - Broker 创建带 NEWNS 的 AgentTask 和 eager memfs Transaction；
 - 未请求 NEWNS 的共享 mount namespace 会被拒绝，避免替换 Broker 的宿主视图；

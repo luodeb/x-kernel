@@ -571,6 +571,12 @@ pub fn sys_mmap(
             mapping
                 .aspace_mut()
                 .map_runtime_vma(vma, request.flags.is_populate(), runtime)?;
+            if request.map_type.is_shared()
+                && let Some(file) = file.as_ref()
+                && file.has_authority()
+            {
+                kprocess::agent_task::track_shared_mapping(file);
+            }
         } else {
             let runtime = match request.map_type {
                 MapType::Shared => VmRuntimeRef::new_anon_shared(start, length, page_size)?,

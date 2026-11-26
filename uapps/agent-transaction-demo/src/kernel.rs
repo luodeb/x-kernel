@@ -5,18 +5,22 @@
 #[cfg(target_arch = "aarch64")]
 use std::{ffi::CString, fs, io, os::fd::RawFd, path::PathBuf};
 
+/// The one private syscall, `agent_ctl(cmd, attr, size)`; the constants
+/// around it are its commands, and arguments travel as a block of `u64`s.
 #[cfg(target_arch = "aarch64")]
-const AGENT_TASK_CREATE: usize = 244;
+const SYS_AGENT_CTL: libc::c_long = 244;
 #[cfg(target_arch = "aarch64")]
-const AGENT_FORK: usize = 248;
+const AGENT_TASK_CREATE: usize = 0;
 #[cfg(target_arch = "aarch64")]
-const AGENT_TASK_END: usize = 252;
+const AGENT_FORK: usize = 4;
 #[cfg(target_arch = "aarch64")]
-const AGENT_TXN_CREATE: usize = 253;
+const AGENT_TASK_END: usize = 8;
 #[cfg(target_arch = "aarch64")]
-const AGENT_TXN_CTL: usize = 254;
+const AGENT_TXN_CREATE: usize = 9;
 #[cfg(target_arch = "aarch64")]
-const AGENT_TXN_READ: usize = 255;
+const AGENT_TXN_CTL: usize = 10;
+#[cfg(target_arch = "aarch64")]
+const AGENT_TXN_READ: usize = 11;
 #[cfg(target_arch = "aarch64")]
 const TXN_SEAL: usize = 0;
 #[cfg(target_arch = "aarch64")]
@@ -186,9 +190,17 @@ fn private3(number: usize, a0: usize, a1: usize, a2: usize) -> Result<isize, Str
 
 #[cfg(target_arch = "aarch64")]
 fn raw_private3(number: usize, a0: usize, a1: usize, a2: usize) -> isize {
-    // SAFETY: arguments are scalar values or pointers valid for the duration of
-    // the private syscall; no register or memory clobber is hidden by libc.
-    (unsafe { libc::syscall(number as libc::c_long, a0, a1, a2) }) as isize
+    let attr = [a0 as u64, a1 as u64, a2 as u64];
+    // SAFETY: `attr` outlives the call and its words are scalars or pointers
+    // valid for the duration of the command; libc hides no clobber.
+    (unsafe {
+        libc::syscall(
+            SYS_AGENT_CTL,
+            number,
+            attr.as_ptr(),
+            std::mem::size_of_val(&attr),
+        )
+    }) as isize
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -202,7 +214,15 @@ fn private5(
 ) -> Result<usize, String> {
     // SAFETY: same syscall contract as private3; the output buffer remains
     // alive and writable for the complete call.
-    let result = unsafe { libc::syscall(number as libc::c_long, a0, a1, a2, a3, a4) } as isize;
+    let attr = [a0 as u64, a1 as u64, a2 as u64, a3 as u64, a4 as u64];
+    let result = unsafe {
+        libc::syscall(
+            SYS_AGENT_CTL,
+            number,
+            attr.as_ptr(),
+            std::mem::size_of_val(&attr),
+        )
+    } as isize;
     check(result).map(|value| value as usize)
 }
 

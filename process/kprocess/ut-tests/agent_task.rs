@@ -262,6 +262,48 @@ fn a_revoked_task_denies_every_operation() {
     assert!(task.derive("fs.read /work").is_err());
 }
 
+/// A descriptor's authority is withdrawn when its own task **or any task it was
+/// derived from** is revoked: the grant behind it is only as live as the chain.
+#[def_test]
+fn descriptor_authority_follows_the_derivation_chain() {
+    use kvfs::Authority;
+
+    let parent = AgentTaskIdentity::system()
+        .derive("fs.read /\nspawn 2")
+        .expect("derive parent")
+        .task;
+    let child = parent.derive("fs.read /").expect("derive child").task;
+    let as_authority: Arc<dyn Authority> = child.clone();
+
+    assert!(!as_authority.is_withdrawn());
+    parent.revoke().expect("revoke parent");
+    assert!(!child.is_revoked(), "the child's own state is untouched");
+    assert!(
+        as_authority.is_withdrawn(),
+        "a descriptor obtained under the child dies with the parent"
+    );
+    assert!(!AgentTaskIdentity::system().is_withdrawn());
+}
+
+/// Revoking a parent closes every enforcement point of its descendants, not
+/// only their descriptors: a child cannot keep acquiring after its parent's
+/// grant is gone.
+#[def_test]
+fn revoking_a_parent_closes_the_childs_enforcement_points() {
+    let parent = AgentTaskIdentity::system()
+        .derive("fs.read /\nspawn 2")
+        .expect("derive parent")
+        .task;
+    let child = parent.derive("fs.read /\nspawn 1").expect("derive child").task;
+    assert!(child.charge_spawn().is_ok());
+    parent.revoke().expect("revoke parent");
+
+    assert!(child.is_withdrawn_in_chain());
+    assert_eq!(child.charge_spawn().unwrap_err(), kerrno::KError::PermissionDenied);
+    assert!(child.derive("fs.read /work").is_err());
+    assert!(child.describe().contains("withdrawn (an ancestor is revoked)"));
+}
+
 /// The boot task cannot be revoked: something has to remain able to run.
 #[def_test]
 fn the_boot_task_cannot_be_revoked() {
@@ -269,4 +311,125 @@ fn the_boot_task_cannot_be_revoked() {
         AgentTaskIdentity::system().revoke().unwrap_err(),
         kerrno::KError::PermissionDenied
     );
+}
+
+/// A scratch tree under the kernel root, named by `tag` so tests do not share
+/// state and a rerun on the same disk image reuses what is already there:
+///
+/// ```text
+/// /agent-ut-<tag>/work/src/file
+/// /agent-ut-<tag>/work/out/
+/// /agent-ut-<tag>/secret/key
+/// ```
+fn scratch_tree(tag: &str) -> (String, kvfs::Path) {
+    let cred = kcred::initial_cred();
+    let root = crate::current_fs_context().lock().root().clone();
+    let dir = |parent: &kvfs::Path, name: &str| {
+        parent.child(name).or_else(|_| {
+            parent.mkdir(name, kvfs::NodePermission::from_bits_truncate(0o755), &cred)
+        })
+    };
+    let file = |parent: &kvfs::Path, name: &str| {
+        parent.child(name).or_else(|_| {
+            parent.create(name, kvfs::NodePermission::from_bits_truncate(0o644), &cred)
+        })
+    };
+    let name = format!("agent-ut-{tag}");
+    let base = dir(&root, &name).expect("scratch base");
+    let work = dir(&base, "work").expect("work");
+    file(&dir(&work, "src").expect("src"), "file").expect("file");
+    dir(&work, "out").expect("out");
+    file(&dir(&base, "secret").expect("secret"), "key").expect("key");
+    (format!("/{name}"), base)
+}
+
+/// A restricted task whose `fs.*` entries are bound to the scratch tree.
+///
+/// `bind_anchors` resolves targets with the caller's credentials, which a
+/// kernel test thread does not have, so the entries are bound here directly,
+/// to the same `Node` anchors it would produce for existing paths.
+fn bound(base: &kvfs::Path, prefix: &str, spec: &str) -> Arc<AgentTaskIdentity> {
+    let task = restricted(spec);
+    if let Some(list) = task.grants.lock().as_mut() {
+        for cap in list.iter_mut() {
+            if matches!(cap.kind, Kind::FsRead | Kind::FsWrite) {
+                let relative = cap
+                    .target
+                    .strip_prefix(prefix)
+                    .expect("scratch target")
+                    .trim_start_matches('/');
+                cap.anchor = Some(Anchor::node(&at(base, relative)));
+            }
+        }
+    }
+    task
+}
+
+fn at(base: &kvfs::Path, relative: &str) -> kvfs::Path {
+    relative
+        .split('/')
+        .filter(|name| !name.is_empty())
+        .fold(base.clone(), |path, name| path.child(name).expect("scratch path"))
+}
+
+/// Removing an entry writes the directory that holds it, so it needs
+/// `fs.write` there; reading the directory is not enough.
+#[def_test]
+fn removing_an_entry_needs_fs_write_on_its_directory() {
+    let (prefix, base) = scratch_tree("remove");
+    let task = bound(&base, &prefix, &format!("fs.read {prefix}/work\nfs.write {prefix}/work/out"));
+
+    assert!(task.permits_remove(&at(&base, "work/out"), "result"));
+    assert!(!task.permits_remove(&at(&base, "work/src"), "file"));
+    assert!(!task.permits_remove(&at(&base, "secret"), "key"));
+}
+
+/// A move needs `fs.write` at both ends and must not carry an object to a
+/// place where it can be read when it could not be read where it was.
+#[def_test]
+fn a_move_never_widens_what_the_task_can_do_with_the_object() {
+    let (prefix, base) = scratch_tree("move");
+    let task = bound(&base, &prefix, &format!(
+        "fs.read {prefix}/work\nfs.write {prefix}/work\nfs.write {prefix}/secret"
+    ));
+    let work = at(&base, "work");
+    let secret = at(&base, "secret");
+
+    assert!(
+        !task.permits_move(&secret, "key", &work, "key"),
+        "write access to both ends must not become read access to the key"
+    );
+    assert!(task.permits_move(&at(&base, "work/src"), "file", &at(&base, "work/out"), "file"));
+    assert!(
+        task.permits_move(&work, "draft", &secret, "draft"),
+        "moving to a place with less authority narrows, which is allowed"
+    );
+    assert!(!task.permits_move(&work, "draft", &base, "draft"), "the target needs fs.write");
+}
+
+/// A hard link is a second way to reach the same object, so it follows the
+/// move rule: no grant may reach the object through the new name that does
+/// not already reach it through the old one.
+#[def_test]
+fn a_link_never_reaches_the_object_with_more_authority() {
+    let (prefix, base) = scratch_tree("link");
+    let task = bound(&base, &prefix, &format!(
+        "fs.read {prefix}/work\nfs.write {prefix}/work\nfs.write {prefix}/secret"
+    ));
+
+    assert!(!task.permits_link(&at(&base, "secret/key"), &at(&base, "work"), "key"));
+    assert!(task.permits_link(&at(&base, "work/src/file"), &at(&base, "work/out"), "file"));
+}
+
+/// Mode, owner, times, length by path and extended attributes change the
+/// object itself, so they need `fs.write` on the object.
+#[def_test]
+fn changing_attributes_needs_fs_write_on_the_object() {
+    let (prefix, base) = scratch_tree("setattr");
+    let task = bound(&base, &prefix, &format!("fs.read {prefix}/work\nfs.write {prefix}/work/out"));
+
+    assert!(task.permits_setattr(&at(&base, "work/out")));
+    assert!(!task.permits_setattr(&at(&base, "work/src/file")));
+    assert!(!task.permits_setattr(&at(&base, "secret/key")));
+    assert!(AgentTaskIdentity::system().permits_setattr(&at(&base, "secret/key")));
 }

@@ -11,6 +11,9 @@
 - `fs.exec` 绑定内核计算的内容摘要，shell 和常见工具按显式镜像列表授予；
 - Commit 必须重放内核 Seal 返回的 32 字节摘要，错误摘要不会发布；
 - End 只撤销和回收，不隐式 Commit；Drop 也走关闭 IPC、结束任务和回收 Worker 的路径；
+- Revoke 只由控制器经 task fd 发起，Worker 没有 task fd，不能撤销或恢复自己；撤销不回收进程，
+  需要回收仍要 End；
+- `session.audit` 按行为主体过滤：一个会话只能读到自己任务的记录，不能借此观察其他会话；
 - 工具业务拒绝与协议错误分离，errno 使用 `-32000 - errno` 映射。
 
 真实 QEMU 已验证 `/etc/passwd` 读取和向 `10.0.2.2:80` 的连接均在内核返回 `EACCES`，审计环中

@@ -448,6 +448,9 @@ KVFS 返回映射后的错误，不伪造成功字节数，也不重试可能已
 | T-42 | filesystem 在 transaction 完成后继续使用失效的 mount data borrow | 高 | filesystem 把 `FsContext::data()` byte-slice 引用直接存入 superblock state | opaque data 只作为同步 context 输入；filesystem 必须解析并保存 owned/typed state，generic fill closure 为 `FnOnce` |
 | T-43 | resident inode 暴露磁盘格式无法保存的时间精度，或字段联动关系与磁盘不一致 | 中 | VFS 在 filesystem callback 后重新发布原请求，掩盖后端的范围钳制、字段专有粒度或忽略行为 | `TimestampLimits` 只处理 superblock 级公共能力；callback 复用 `MetadataUpdate` 返回实际生效字段，KVFS 只发布返回值；FAT 日期级 atime、2 秒 mtime/ctime 联动及 KVFS callback 回传测试约束该合同 |
 | T-44 | command-style pseudo file 把多次 write 按 offset 合并，或把一次 write_iter 拆成多次命令 | 高 | 默认标量写入算法处理 command 文件 | `CommandFile` 自有 `write_iter` 完整复制最多 4096 字节的一次请求，忽略 offset，并把 `VfsFile::f_cred` 与完整缓冲区一次性交给 callback |
+| T-46 | 被策略拒绝的 `O_CREAT` 仍留下空文件 | 高 | 创建发生在 `lookup_open`，而 open 策略只在 `vfs_open` 检查已解析对象 | `OpenAccessPolicy::check_create` 在创建之前、父目录锁之外检查 (parent, name)；并发创建者只会让检查多余，不会让它不足 |
+| T-47 | 撤销后仍可经已打开的描述符或共享映射访问对象 | 高 | 授权只在获取时检查 | 打开文件描述携带写一次的 `Authority`；`Files::get_file` 与共享映射缺页逐次重查；撤销时 `zap_mappings` 清页表项。私有文件映射、阻塞中的 I/O、epoll 就绪事件不在覆盖范围内 |
+| T-48 | 策略拒绝了所有 open，任务仍能删除、改名、新建或改属性 | 高 | `unlink`、`rmdir`、`rename`、`link`、`symlink`、`mkdir`、`mknod`、`chmod`、`chown`、`utimes`、`setxattr`、按名 `truncate` 都不经过 open | 每类变更在 VFS 层各有一个策略钩子（`check_remove`、`check_move`、`check_link`、`check_create`、`check_setattr`），在父目录锁之外、操作之前检查；`RENAME_EXCHANGE` 按两个方向各查一次。残留：`mount`、`umount`、`pivot_root`、`chroot` 不在钩子覆盖内 |
 | T-45 | 动态目录后端按名称重新解析 VFS 已锁定的 victim | 高 | `rmdir` callback 只收到字符串，replacement 竞争使后端删除不同 identity | `SimpleDirOps::rmdir` 接收 `LockedDentry`；后端可校验 `inode_ref()`，`mkdir` 同时接收 parent inode、prepared mode 和 credential |
 
 ## 故障模式与影响分析（FMEA）

@@ -46,7 +46,7 @@ mod types;
 mod xattr;
 
 pub use access_policy::{
-    OpenAccess, OpenAccessPolicy, check_open_access, register_open_access_policy,
+    Authority, OpenAccess, OpenAccessPolicy, check_open_access, register_open_access_policy,
 };
 pub use address_space::{
     AddressSpace, AddressSpaceOperations, AddressSpaceViewGuard, ReadaheadControl,

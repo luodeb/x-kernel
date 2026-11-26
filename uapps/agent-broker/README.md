@@ -52,6 +52,7 @@ Agent 结束后，`xagent-pi` 打印 Seal manifest 和 SHA-256，默认等待人
 实现 `xagent-pi/docs/protocol.md` 的全部方法：
 
 - `session.create / seal / commit / rollback / abort / end`；
+- 协议 0.2 新增 `session.revoke / status / audit`：不杀进程地收回任务权限，读出内核状态和本任务审计；
 - `tool.call`：`read / ls / grep / find / write / edit / bash`；
 - 换行分隔 JSON-RPC 2.0，一次 TCP 连接一个请求；
 - `network=false` 和 `transaction=true` 强制检查；

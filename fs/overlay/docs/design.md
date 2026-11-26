@@ -28,7 +28,7 @@ AgentTask -> private mount namespace -> current path -> ordinary VFS syscalls
 - Abort 不触碰 lower；Active 事务随 `agent_task_end` 自动放弃，Sealed 保留给 Broker 决定。
 - Rollback 核对 lower after 版本，逆序从 base 恢复。
 
-每个 Version 包含对象类型、mode、uid/gid、长度和内容 SHA-256。ChangeSet 同时记录目录，支持新增和删除空目录。
+每个 Version 包含对象类型、mode、uid/gid、长度和内容 SHA-256。目录的长度固定记为 0、SHA-256 记为全 0：各文件系统报告的目录大小含义不同（memfs 是目录项个数，ext4 是分配的块大小），base/current 是 memfs，lower 通常是 ext4，直接比较会把每个目录都判成冲突。目录内容由其下各项自己的 Version 表达。ChangeSet 同时记录目录，支持新增和删除空目录。
 
 ## 发布与恢复
 

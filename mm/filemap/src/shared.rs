@@ -287,6 +287,13 @@ impl FileSharedRuntime {
         flags: MappingFlags,
         pgtbl: &mut PageTableMut,
     ) -> FaultCompletionResult {
+        // A shared mapping is a live channel to the file, so it is only as good
+        // as the grant the file was opened under. Revocation zaps the PTEs
+        // (see `AddressSpace::zap_mappings`); the fault that follows lands here.
+        // The fault holds this MM's lock, and the zap needs it, so a fault
+        // either finishes before the zap (and is zapped) or sees the revoked
+        // state.
+        self.0.source.file().check_authority()?;
         let addr = ctx.address().align_down(self.page_size());
         let page_file_offset = ctx.page_file_offset(addr).ok_or(KError::BadAddress)?;
         // A fault only fails once the faulting page itself starts at or past

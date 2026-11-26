@@ -70,6 +70,19 @@ impl Broker {
                 self.session_mut(&params.session_id)?.rollback()?;
                 Ok(json!({"ok": true}))
             }
+            "session.revoke" => {
+                let params: SessionParams = decode(request.params)?;
+                self.session_mut(&params.session_id)?.revoke()?;
+                Ok(json!({"ok": true}))
+            }
+            "session.status" => {
+                let params: SessionParams = decode(request.params)?;
+                self.session_mut(&params.session_id)?.status()
+            }
+            "session.audit" => {
+                let params: SessionParams = decode(request.params)?;
+                self.session_mut(&params.session_id)?.audit()
+            }
             "session.abort" => {
                 let params: SessionParams = decode(request.params)?;
                 self.session_mut(&params.session_id)?.abort()?;
@@ -289,6 +302,22 @@ impl Session {
 
     fn abort(&mut self) -> Result<(), RpcError> {
         kernel::abort(&self.transaction)
+    }
+
+    /// Withdraws the task's authority but leaves the worker running and the
+    /// transaction open, so a human can still review, commit or abort what
+    /// was staged before the revocation.
+    fn revoke(&mut self) -> Result<(), RpcError> {
+        kernel::revoke_task(&self.task)
+    }
+
+    fn status(&mut self) -> Result<Value, RpcError> {
+        Ok(json!({ "status": kernel::task_status(&self.task)? }))
+    }
+
+    fn audit(&mut self) -> Result<Value, RpcError> {
+        let audit = kernel::audit()?;
+        Ok(json!({ "entries": kernel::audit_entries_for(&audit, self.task_id) }))
     }
 
     fn end(&mut self) -> Result<(), RpcError> {

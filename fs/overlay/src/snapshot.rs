@@ -40,9 +40,13 @@ impl Version {
     pub(crate) fn read(path: &Path, cred: &Arc<Cred>) -> KResult<Self> {
         let metadata = path.metadata();
         let node_type = metadata.mode.node_type();
-        let sha256 = match node_type {
-            NodeType::Directory => [0; 32],
-            NodeType::RegularFile => hash_file(path, cred)?,
+        // A directory's reported size is filesystem-specific (memfs reports its
+        // entry count, ext4 its block allocation), so it cannot be compared
+        // between the memfs snapshots and the lower workspace. Its contents are
+        // already versioned through the entries beneath it.
+        let (sha256, length_bytes) = match node_type {
+            NodeType::Directory => ([0; 32], 0),
+            NodeType::RegularFile => (hash_file(path, cred)?, metadata.size),
             _ => return Err(KError::OperationNotSupported),
         };
         Ok(Self {
@@ -50,7 +54,7 @@ impl Version {
             mode: metadata.mode.permission(),
             uid: metadata.uid,
             gid: metadata.gid,
-            length_bytes: metadata.size,
+            length_bytes,
             sha256,
         })
     }

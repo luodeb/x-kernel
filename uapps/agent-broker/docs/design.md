@@ -6,7 +6,7 @@
 
 1. `agent_broker` library 是用户态 Transaction MVP。`Broker` 分配事务 id 并创建 base/current
    两份工作区快照；`Transaction` 执行 typed file intents、生成预览、发布和回滚。
-2. `agent-broker-server` 是实际网络控制面，调用私有 ABI 244–255，让 Worker 在内核
+2. `agent-broker-server` 是实际网络控制面，调用私有 syscall `agent_ctl`（244，按命令分发），让 Worker 在内核
    Agent Task 中运行，并使用内核 eager overlay Transaction。两层不能混为一谈：网络服务
    不依赖用户态快照事务来提供强制边界。
 
@@ -29,6 +29,11 @@ xagent-pi --TCP/JSON-RPC--> broker accept loop --> Session
 
 Worker 通过 `agent_fork` 出生即绑定任务。fork 后 Worker 关闭 task fd 和 txn fd，只保留 UnixStream
 的工具 IPC，因此 Worker 即使被命令注入控制，也不能调用 Seal、Commit、Abort、Rollback 或 End。
+
+`session.revoke` 对 task fd 调 `TASK_REVOKE`：Worker 不被杀死，transaction 仍归 Broker 控制，
+所以撤销前暂存的修改仍可 Seal、Commit 或 Abort；内核随后拒绝 Worker 的新获取和对已持有描述符、
+共享映射的使用。`session.status` 原样返回 `TASK_STATUS` 文本；`session.audit` 读全局审计环，只保留
+行为主体等于本会话 task id 的记录，避免一个会话看到另一个会话的活动。
 
 Broker 的 accept loop 当前串行处理连接。客户端可以并发连接，但请求会逐个完成；每个 Worker 也
 串行执行自己的工具。这是有意的演示期简化，避免多线程进程中 fork 的锁继承问题。

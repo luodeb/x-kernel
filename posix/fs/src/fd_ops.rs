@@ -246,6 +246,9 @@ fn fcntl_lock(fd: c_int, cmd: u32, arg: usize) -> KResult<isize> {
         let table = table.read();
         (table.get_file(fd)?, table.lock_owner())
     };
+    // The one descriptor path that reads the table directly instead of going
+    // through `Files::get_file`; a revoked open file must not take locks either.
+    file.check_authority()?;
     if file.is_path() {
         return Err(KError::BadFileDescriptor);
     }

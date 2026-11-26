@@ -477,6 +477,66 @@ cgroup still key on the stable token; the address-space exchange stays a pure
 pointer swap in `replace_current_address_space`, with no identity work in its
 callback.
 
+## Agent Task contract object and revocation
+
+`src/agent_task.rs` owns `AgentTaskIdentity`: every `Process` holds a
+non-`Option` task, derived only by narrowing (`derive`) from its parent's. The
+full design and its argument live in `docs/agent-task-architecture.md` at the
+repository root; this section records what the crate enforces and where.
+
+- **Enforcement points.** derive, fork, exec (image SHA-256), open
+  (`check_open` on the resolved object), creation by `O_CREAT`, `mkdir`,
+  `mknod` and `symlink` (`check_create` on the parent and name, before the
+  entry exists), removal (`check_remove`), rename and hard link (`check_move`,
+  `check_link`), attribute changes (`check_setattr`), socket creation
+  (`check_socket`), connect and addressed sends (literal peer), Unix socket
+  reach (`check_unix_path`, `check_unix_abstract`), setns (bundle membership)
+  and mmap (subtree budget). kvfs, knet and posix/mm call
+  in through the policy traits or the free functions in this module; none of
+  them names the task type.
+- **Namespace and attribute changes.** Creating or removing an entry writes
+  its directory, so both need an `fs.write` grant covering the entry
+  (`permits_create`, `permits_remove`); changing mode, owner, times, length
+  by name or extended attributes needs `fs.write` on the object
+  (`permits_setattr`). A rename needs both ends writable, and a rename or link
+  must not widen authority: every `fs.read`/`fs.write` grant that would cover
+  the destination must already cover the source (`permits_move`,
+  `permits_link`), the rule Landlock enforces with
+  `LANDLOCK_ACCESS_FS_REFER`. Moves are judged by parent and name, never by
+  the inode found there, because the name is not locked when the check runs.
+  Inside a transaction every path is first mapped to its logical workspace
+  path, as for opens.
+- **Sockets.** A restricted task may create only IPv4 TCP and UDP sockets and
+  Unix sockets (`check_socket`): raw IP, packet, vsock and netlink sockets reach
+  the network or the host without naming an address the task was granted.
+  A datagram sent to an explicit inet address is judged like a connect to it.
+  A pathname Unix socket needs `fs.write` on the socket file itself, the write
+  Linux's DAC check asks for; an abstract name, which no grant can name, is
+  reachable only if a process of the caller's task or of a task derived from
+  it bound it (`UnixScope`, recorded at bind), the scoping Landlock applies to
+  the same sockets. knet resolves both kinds of name in one place, so connect
+  and `sendto` share the check. Inet and Unix connects bind the descriptor's
+  authority, so revoking cuts established flows of both kinds. `socketpair` is
+  not judged.
+- **Revocation is chain-wide.** Every acquisition point asks
+  `is_withdrawn_in_chain()`, so revoking a task also withdraws its
+  descendants. `is_revoked()` is display-only.
+- **Held authority.** The open policy returns the task as the descriptor's
+  `kvfs::Authority`; socket connects bind `current_authority()`. Shared file
+  mappings of stamped files are indexed in `SHARED_MAPPED` (weak references);
+  `revoke()` calls `zap_withdrawn_mappings()`, whose count is recorded in the
+  audit entry.
+- **Memory is not withdrawn.** `check_memory` keeps enforcing the budget but
+  does not refuse a revoked task: memory is a budget, not authority over an
+  object, and refusing the next allocation would turn revoke into a kill at
+  whatever moment the allocator next asks. Private file mappings are left
+  alone for the same reason. A file-backed mapping still needs a descriptor,
+  which `Files::get_file` refuses once the authority is withdrawn.
+- **Audit.** A fixed 128-entry ring (`record`) keeps derive, revoke, end and
+  every refusal (`open`, `create`, `remove`, `rename`, `link`, `setattr`,
+  `socket`, `connect`, `unix`, `map`, `use`, ...). It is memory
+  only; nothing is persisted.
+
 ## Concurrency model
 
 Last-thread POSIX cleanup calls `exit_signal_handlers` before process completion,

@@ -2,31 +2,46 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Exercises the private syscalls (`244..=246`) against a running kernel.
+//! Exercises the `agent_ctl` private syscall against a running kernel.
 //!
 //! This exists to prove the object is real, not modelled: the numbers printed
 //! here are read back out of the kernel, and the last step asserts that
 //! authority cannot be regained. On any other architecture it compiles to a
 //! stub, so the host can still run the trace and diff modes.
 
-/// `agent_task_create`: derives a task and returns its fd.
-pub const NR_CREATE: usize = 244;
-/// `agent_task_enter`: installs an fd's task on the calling process.
-pub const NR_ENTER: usize = 245;
-/// `agent_task_status`: copies a textual description out.
-pub const NR_STATUS: usize = 246;
-/// `agent_task_image_id`: reports the content identity of an opened image.
-pub const NR_IMAGE_ID: usize = 247;
-/// `agent_fork`: forks a child that is born holding the fd's task.
-pub const NR_FORK: usize = 248;
-/// `agent_task_self`: reports the calling process's own task.
-pub const NR_SELF: usize = 249;
-/// `agent_task_audit`: copies the kernel's provenance ring out.
-pub const NR_AUDIT: usize = 250;
-/// `agent_task_revoke`: takes the task's authority back.
-pub const NR_REVOKE: usize = 251;
-/// `agent_task_end`: revokes the task and reclaims what it created.
-pub const NR_END: usize = 252;
+/// The one private syscall: `agent_ctl(cmd, attr, size)`. Every operation
+/// below is a command of it; `attr` is a block of `u64` fields.
+pub const SYS_AGENT_CTL: usize = 244;
+
+/// `TASK_CREATE`: derives a task and returns its fd.
+pub const NR_CREATE: usize = 0;
+/// `TASK_ENTER`: installs an fd's task on the calling process.
+pub const NR_ENTER: usize = 1;
+/// `TASK_STATUS`: copies a textual description out.
+pub const NR_STATUS: usize = 2;
+/// `IMAGE_ID`: reports the content identity of an opened image.
+pub const NR_IMAGE_ID: usize = 3;
+/// `TASK_FORK`: forks a child that is born holding the fd's task.
+pub const NR_FORK: usize = 4;
+/// `TASK_SELF`: reports the calling process's own task.
+pub const NR_SELF: usize = 5;
+/// `AUDIT`: copies the kernel's provenance ring out.
+pub const NR_AUDIT: usize = 6;
+/// `TASK_REVOKE`: takes the task's authority back.
+pub const NR_REVOKE: usize = 7;
+/// `TASK_END`: revokes the task and reclaims what it created.
+pub const NR_END: usize = 8;
+
+/// Issues `agent_ctl(cmd, {a0, a1, a2}, 24)`.
+fn agent_ctl(cmd: usize, a0: usize, a1: usize, a2: usize) -> isize {
+    let attr = [a0 as u64, a1 as u64, a2 as u64];
+    syscall3(
+        SYS_AGENT_CTL,
+        cmd,
+        attr.as_ptr() as usize,
+        core::mem::size_of_val(&attr),
+    )
+}
 
 #[cfg(target_arch = "aarch64")]
 fn syscall3(number: usize, a0: usize, a1: usize, a2: usize) -> isize {
@@ -71,21 +86,12 @@ fn create_with_ns(spec: &str, agent: Option<&str>, ns_flags: u64) -> isize {
     let agent_ptr = agent_bytes
         .as_mut()
         .map_or(0, |bytes| bytes.as_ptr() as usize);
-    let ret: isize;
-    // SAFETY: `svc 0` with the documented register/argument mapping. All three
-    // pointers come from live, NUL-terminated buffers owned above.
-    unsafe {
-        core::arch::asm!(
-            "svc 0",
-            inlateout("x0") spec_bytes.as_ptr() as usize => ret,
-            in("x1") agent_ptr,
-            in("x2") ns_flags as usize,
-            in("x3") 0usize,
-            in("x8") NR_CREATE,
-            options(nostack),
-        );
-    }
-    ret
+    agent_ctl(
+        NR_CREATE,
+        spec_bytes.as_ptr() as usize,
+        agent_ptr,
+        ns_flags as usize,
+    )
 }
 
 fn create(spec: &str) -> isize {
@@ -93,12 +99,12 @@ fn create(spec: &str) -> isize {
 }
 
 fn enter(fd: isize) -> isize {
-    syscall3(NR_ENTER, fd as usize, 0, 0)
+    agent_ctl(NR_ENTER, fd as usize, 0, 0)
 }
 
 fn status(fd: isize) -> String {
     let mut buf = [0u8; 512];
-    let len = syscall3(NR_STATUS, fd as usize, buf.as_mut_ptr() as usize, buf.len());
+    let len = agent_ctl(NR_STATUS, fd as usize, buf.as_mut_ptr() as usize, buf.len());
     if len < 0 {
         return format!("<status failed: errno {}>", -len);
     }
@@ -177,7 +183,7 @@ fn report(what: &str, ok: bool, failures: &mut i32) {
 
 fn image_id(fd: isize) -> String {
     let mut buf = [0u8; 128];
-    let len = syscall3(
+    let len = agent_ctl(
         NR_IMAGE_ID,
         fd as usize,
         buf.as_mut_ptr() as usize,
@@ -257,7 +263,7 @@ pub fn run_exec() -> i32 {
 
 fn self_task() -> String {
     let mut buf = [0u8; 512];
-    let len = syscall3(NR_SELF, buf.as_mut_ptr() as usize, buf.len(), 0);
+    let len = agent_ctl(NR_SELF, buf.as_mut_ptr() as usize, buf.len(), 0);
     if len < 0 {
         return format!("<self failed: errno {}>", -len);
     }
@@ -288,7 +294,7 @@ pub fn run_fork() -> i32 {
     }
 
     let _ = std::io::Write::flush(&mut std::io::stdout());
-    let pid = syscall3(NR_FORK, task as usize, 0, 0);
+    let pid = agent_ctl(NR_FORK, task as usize, 0, 0);
     if pid < 0 {
         println!("  agent_fork errno {}", -pid);
         return 1;
@@ -633,7 +639,7 @@ fn raw_sleep_ms(_millis: usize) {}
 
 fn audit_log() -> String {
     let mut buf = alloc_vec(4096);
-    let len = syscall3(NR_AUDIT, buf.as_mut_ptr() as usize, buf.len(), 0);
+    let len = agent_ctl(NR_AUDIT, buf.as_mut_ptr() as usize, buf.len(), 0);
     if len < 0 {
         return format!("<audit failed: errno {}>", -len);
     }
@@ -754,7 +760,7 @@ pub fn run_ns_derive() -> i32 {
     print!("{}", status(task));
 
     let _ = std::io::Write::flush(&mut std::io::stdout());
-    let pid = syscall3(NR_FORK, task as usize, 0, 0);
+    let pid = agent_ctl(NR_FORK, task as usize, 0, 0);
     if pid < 0 {
         println!("  agent_fork errno {}", -pid);
         return 1;
@@ -826,7 +832,7 @@ fn report_p(label: &str, ok: bool, failures: &mut i32) {
 }
 
 fn revoke(fd: isize) -> isize {
-    syscall3(NR_REVOKE, fd as usize, 0, 0)
+    agent_ctl(NR_REVOKE, fd as usize, 0, 0)
 }
 
 /// Revocation: the authority can be taken back after it was granted.
@@ -898,7 +904,7 @@ pub fn run_revoke() -> i32 {
 }
 
 fn end_task(fd: isize) -> isize {
-    syscall3(NR_END, fd as usize, 0, 0)
+    agent_ctl(NR_END, fd as usize, 0, 0)
 }
 
 /// Ending a task: revoke, then reclaim the processes it created.
@@ -924,7 +930,7 @@ pub fn run_end() -> i32 {
     let mut pids = Vec::new();
     for _ in 0..2 {
         let _ = std::io::Write::flush(&mut std::io::stdout());
-        let pid = syscall3(NR_FORK, task as usize, 0, 0);
+        let pid = agent_ctl(NR_FORK, task as usize, 0, 0);
         if pid == 0 {
             raw_sleep_ms(5000);
             raw_exit(0);
