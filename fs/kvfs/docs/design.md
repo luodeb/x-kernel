@@ -207,14 +207,17 @@ is unrestricted; a denial answers `VfsError::OperationNotPermitted` (`EPERM`).
 
 kvfs defines `OpenAccessPolicy` and `Authority` in `src/access_policy.rs`;
 `kagent` implements both for Agent Tasks and registers the policy at boot
-(`register_open_access_policy`). kvfs never names the task type.
+(`register_open_access_policy`). kvfs never names the task type. Neither trait
+has default methods: a hook added later does not compile until every policy has
+answered it, so no policy can permit a change only because nobody wrote its
+method.
 
 - `check_create(parent, name)` runs in `lookup_open` **before** `O_CREAT`
   creates the entry, outside the parent's namespace lock. It must run there:
   `check_open` only sees the resolved object, and a refusal after creation
   would fail the open but leave the empty file behind. A concurrent creator
   can make the check unnecessary (the entry turns out to exist), never
-  insufficient. The default implementation permits.
+  insufficient.
 - `check_open(path, access)` runs in `VfsFileBuilder::vfs_open` on the resolved
   path, in the same call that binds the descriptor; `O_PATH` is exempt.
 - Changes that never open anything have their own hooks, so a policy that

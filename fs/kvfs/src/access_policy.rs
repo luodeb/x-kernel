@@ -69,15 +69,21 @@ pub trait Authority: Send + Sync {
     /// Records that a use of an object (by inode number) was refused because
     /// this authority is withdrawn. Refusals are exactly the events a
     /// compromised runtime would stop logging, so the kernel keeps them.
-    fn note_denied_use(&self, _object: u64) {}
+    fn note_denied_use(&self, object: u64);
 
     /// Notes that `file`, stamped with this authority, now backs a shared
     /// mapping: memory access does not pass through the descriptor, so a
-    /// withdrawal has to reach the mapping's page tables instead.
-    fn note_shared_mapping(&self, _file: &Arc<crate::VfsFile>) {}
+    /// withdrawal has to reach the mapping's page tables instead. An
+    /// implementation that does nothing here cannot revoke such a mapping.
+    fn note_shared_mapping(&self, file: &Arc<crate::VfsFile>);
 }
 
-/// Decides whether the current task may open a resolved object.
+/// Decides whether the current task may open a resolved object, or change a
+/// path without opening it.
+///
+/// No method has a default. Each one is a place where a policy that forgot to
+/// answer would silently permit, so a hook added here later must be answered
+/// by every policy before the kernel builds again.
 pub trait OpenAccessPolicy: Send + Sync {
     /// Checks `access` to `path` for the calling task.
     ///
@@ -94,14 +100,12 @@ pub trait OpenAccessPolicy: Send + Sync {
     /// `O_CREAT` creates the entry during lookup, before [`Self::check_open`]
     /// sees the resolved object, so a refusal there would come too late: the
     /// open fails but the empty file stays. This hook runs before the entry
-    /// exists. The default permits, for policies that only judge opens.
+    /// exists.
     ///
     /// # Errors
     ///
     /// [`kerrno::KError::PermissionDenied`] when the creation is not permitted.
-    fn check_create(&self, _parent: &Path, _name: &str) -> KResult<()> {
-        Ok(())
-    }
+    fn check_create(&self, parent: &Path, name: &str) -> KResult<()>;
 
     /// Checks that the calling task may remove the entry `name` from `parent`.
     ///
@@ -111,9 +115,7 @@ pub trait OpenAccessPolicy: Send + Sync {
     /// # Errors
     ///
     /// [`kerrno::KError::PermissionDenied`] when the removal is not permitted.
-    fn check_remove(&self, _parent: &Path, _name: &str) -> KResult<()> {
-        Ok(())
-    }
+    fn check_remove(&self, parent: &Path, name: &str) -> KResult<()>;
 
     /// Checks that the calling task may move the entry `from_name` in
     /// `from_parent` to `to_name` in `to_parent`, replacing any entry there.
@@ -129,13 +131,11 @@ pub trait OpenAccessPolicy: Send + Sync {
     /// [`kerrno::KError::PermissionDenied`] when the move is not permitted.
     fn check_move(
         &self,
-        _from_parent: &Path,
-        _from_name: &str,
-        _to_parent: &Path,
-        _to_name: &str,
-    ) -> KResult<()> {
-        Ok(())
-    }
+        from_parent: &Path,
+        from_name: &str,
+        to_parent: &Path,
+        to_name: &str,
+    ) -> KResult<()>;
 
     /// Checks that the calling task may give the existing object `source` the
     /// additional name `name` in `parent`.
@@ -147,9 +147,7 @@ pub trait OpenAccessPolicy: Send + Sync {
     /// # Errors
     ///
     /// [`kerrno::KError::PermissionDenied`] when the link is not permitted.
-    fn check_link(&self, _source: &Path, _parent: &Path, _name: &str) -> KResult<()> {
-        Ok(())
-    }
+    fn check_link(&self, source: &Path, parent: &Path, name: &str) -> KResult<()>;
 
     /// Checks that the calling task may change the attributes of `path`
     /// without opening it: mode, owner, timestamps, length by path, and
@@ -158,9 +156,7 @@ pub trait OpenAccessPolicy: Send + Sync {
     /// # Errors
     ///
     /// [`kerrno::KError::PermissionDenied`] when the change is not permitted.
-    fn check_setattr(&self, _path: &Path) -> KResult<()> {
-        Ok(())
-    }
+    fn check_setattr(&self, path: &Path) -> KResult<()>;
 }
 
 static_lock! {

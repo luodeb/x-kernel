@@ -3,13 +3,14 @@
 // See LICENSES for license details.
 
 use alloc::sync::Arc;
-use core::any::Any;
+use core::{any::Any, net::IpAddr};
 
+use kerrno::{KError, KResult};
 use unittest::def_test;
 
 use crate::{AsThread, TaskAuthority, UnrestrictedAuthority};
 
-/// An authority that covers nothing but itself.
+/// An authority that covers nothing but itself and refuses every check.
 struct Narrow;
 
 impl TaskAuthority for Narrow {
@@ -19,6 +20,50 @@ impl TaskAuthority for Narrow {
 
     fn covers(&self, other: &dyn TaskAuthority) -> bool {
         core::ptr::addr_eq(self, other)
+    }
+
+    fn charge_fork(&self) -> KResult<()> {
+        Err(KError::PermissionDenied)
+    }
+
+    fn cgroup(&self) -> Option<Arc<kcgroup::Cgroup>> {
+        None
+    }
+
+    fn child_namespaces(&self) -> Option<(Arc<kns::NsProxy>, Option<fs_context::FsStruct>)> {
+        None
+    }
+
+    fn descriptor_authority(self: Arc<Self>) -> Option<Arc<dyn kvfs::Authority>> {
+        None
+    }
+
+    fn check_exec(&self, _image: &kvfs::VfsFile) -> KResult<()> {
+        Err(KError::PermissionDenied)
+    }
+
+    fn check_connect(&self, _peer: (IpAddr, u16)) -> KResult<()> {
+        Err(KError::PermissionDenied)
+    }
+
+    fn check_socket(&self, _family: u32, _ty: u32) -> KResult<()> {
+        Err(KError::PermissionDenied)
+    }
+
+    fn check_unix_path(&self, _path: &kvfs::Path) -> KResult<()> {
+        Err(KError::PermissionDenied)
+    }
+
+    fn check_unix_abstract(&self, _binder: Option<&dyn TaskAuthority>) -> KResult<()> {
+        Err(KError::PermissionDenied)
+    }
+
+    fn check_setns(&self, _target: &kns::NsFd) -> KResult<()> {
+        Err(KError::PermissionDenied)
+    }
+
+    fn check_memory(&self, _additional: u64) -> KResult<()> {
+        Err(KError::NoMemory)
     }
 }
 

@@ -492,6 +492,10 @@ places and knows nothing else about it:
 - **hooks for other crates.** `task_authority::check_*` resolve the calling
   process's authority for kexec, knet and posix; a kernel task is not judged.
 
+The trait has no default methods. `UnrestrictedAuthority` answers every hook
+explicitly, so adding a hook forces each implementation to decide what it
+means for that authority instead of inheriting "allowed".
+
 The Agent Task implementation lives in `process/kagent`.
 
 ## Concurrency model

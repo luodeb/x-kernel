@@ -11,9 +11,12 @@
 //! so the policy behind them lives in the crate that implements it (`kagent`),
 //! and nothing here names that crate.
 //!
-//! Every method defaults to "unrestricted", which is all
-//! [`UnrestrictedAuthority`] is: the authority the boot task starts with and
-//! every process inherits until something narrower is installed.
+//! No method has a default. A hook added here later must be answered by every
+//! implementation before the kernel builds again, so a policy can never permit
+//! something only because nobody wrote the method for it.
+//! [`UnrestrictedAuthority`] answers "allowed" to all of them explicitly: it is
+//! the authority the boot task starts with and every process inherits until
+//! something narrower is installed.
 
 use alloc::sync::Arc;
 use core::{any::Any, net::IpAddr};
@@ -38,61 +41,39 @@ pub trait TaskAuthority: Any + Send + Sync {
     fn covers(&self, other: &dyn TaskAuthority) -> bool;
 
     /// Charges one new process to `self` before a fork creates anything.
-    fn charge_fork(&self) -> KResult<()> {
-        Ok(())
-    }
+    fn charge_fork(&self) -> KResult<()>;
 
     /// The cgroup a process bound to `self` must be moved into.
-    fn cgroup(&self) -> Option<Arc<kcgroup::Cgroup>> {
-        None
-    }
+    fn cgroup(&self) -> Option<Arc<kcgroup::Cgroup>>;
 
     /// The namespace bundle, and the filesystem context that goes with it, a
     /// process created under `self` must start in.
-    fn child_namespaces(&self) -> Option<(Arc<kns::NsProxy>, Option<fs_context::FsStruct>)> {
-        None
-    }
+    fn child_namespaces(&self) -> Option<(Arc<kns::NsProxy>, Option<fs_context::FsStruct>)>;
 
     /// The authority to stamp on a descriptor obtained under `self`, so later
     /// uses re-check it; `None` when there is nothing to re-check.
-    fn descriptor_authority(self: Arc<Self>) -> Option<Arc<dyn kvfs::Authority>> {
-        None
-    }
+    fn descriptor_authority(self: Arc<Self>) -> Option<Arc<dyn kvfs::Authority>>;
 
     /// Judges executing the already-opened `image`.
-    fn check_exec(&self, _image: &kvfs::VfsFile) -> KResult<()> {
-        Ok(())
-    }
+    fn check_exec(&self, image: &kvfs::VfsFile) -> KResult<()>;
 
     /// Judges reaching the inet `peer`, by `connect` or an addressed send.
-    fn check_connect(&self, _peer: (IpAddr, u16)) -> KResult<()> {
-        Ok(())
-    }
+    fn check_connect(&self, peer: (IpAddr, u16)) -> KResult<()>;
 
     /// Judges creating a socket of `family` and `ty`.
-    fn check_socket(&self, _family: u32, _ty: u32) -> KResult<()> {
-        Ok(())
-    }
+    fn check_socket(&self, family: u32, ty: u32) -> KResult<()>;
 
     /// Judges reaching the Unix socket file at `path`.
-    fn check_unix_path(&self, _path: &kvfs::Path) -> KResult<()> {
-        Ok(())
-    }
+    fn check_unix_path(&self, path: &kvfs::Path) -> KResult<()>;
 
     /// Judges reaching an abstract Unix socket bound under `binder`.
-    fn check_unix_abstract(&self, _binder: Option<&dyn TaskAuthority>) -> KResult<()> {
-        Ok(())
-    }
+    fn check_unix_abstract(&self, binder: Option<&dyn TaskAuthority>) -> KResult<()>;
 
     /// Judges joining the namespace `target` with `setns`.
-    fn check_setns(&self, _target: &kns::NsFd) -> KResult<()> {
-        Ok(())
-    }
+    fn check_setns(&self, target: &kns::NsFd) -> KResult<()>;
 
     /// Judges mapping `additional` more bytes.
-    fn check_memory(&self, _additional: u64) -> KResult<()> {
-        Ok(())
-    }
+    fn check_memory(&self, additional: u64) -> KResult<()>;
 }
 
 /// The authority of the boot task: everything is allowed.
@@ -105,6 +86,52 @@ impl TaskAuthority for UnrestrictedAuthority {
 
     fn covers(&self, _other: &dyn TaskAuthority) -> bool {
         true
+    }
+
+    fn charge_fork(&self) -> KResult<()> {
+        Ok(())
+    }
+
+    fn cgroup(&self) -> Option<Arc<kcgroup::Cgroup>> {
+        None
+    }
+
+    fn child_namespaces(&self) -> Option<(Arc<kns::NsProxy>, Option<fs_context::FsStruct>)> {
+        None
+    }
+
+    /// Nothing to re-check: a descriptor obtained here stays as good as the
+    /// credentials that opened it.
+    fn descriptor_authority(self: Arc<Self>) -> Option<Arc<dyn kvfs::Authority>> {
+        None
+    }
+
+    fn check_exec(&self, _image: &kvfs::VfsFile) -> KResult<()> {
+        Ok(())
+    }
+
+    fn check_connect(&self, _peer: (IpAddr, u16)) -> KResult<()> {
+        Ok(())
+    }
+
+    fn check_socket(&self, _family: u32, _ty: u32) -> KResult<()> {
+        Ok(())
+    }
+
+    fn check_unix_path(&self, _path: &kvfs::Path) -> KResult<()> {
+        Ok(())
+    }
+
+    fn check_unix_abstract(&self, _binder: Option<&dyn TaskAuthority>) -> KResult<()> {
+        Ok(())
+    }
+
+    fn check_setns(&self, _target: &kns::NsFd) -> KResult<()> {
+        Ok(())
+    }
+
+    fn check_memory(&self, _additional: u64) -> KResult<()> {
+        Ok(())
     }
 }
 
