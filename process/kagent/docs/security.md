@@ -35,11 +35,13 @@ is therefore a hole this crate cannot see; the call sites are listed in
 | T-14 | Revocation turns into an uncontrolled kill | Medium | A revoked task is refused memory and dies at its next allocation | `check_memory` enforces only the budget, not revocation; processes stay alive and observable until `end`. |
 | T-15 | A task that may not open a file still deletes, renames or re-modes it | High | Only opens were judged; `unlink`, `rmdir`, `rename`, `link`, `symlink`, `mkdir`, `mknod`, `chmod`, `chown`, `utimes`, `setxattr` and `truncate(2)` never open anything, so outside the transaction workspace they changed the real file system unaudited | kvfs calls the policy before each of these changes; entry changes need `fs.write` on the directory, attribute changes `fs.write` on the object, and renames and links must not widen any `fs.read`/`fs.write` grant (Landlock's REFER rule). A withdrawn task is refused all of them and every refusal is audited. Residual: `mount`, `umount`, `pivot_root` and `chroot` are not judged. |
 | T-16 | A task with no `net.connect` grant still reaches the network or a local service | High | Only `connect` was judged: a UDP `sendto` with a destination address, a connect or send to a Unix socket (pathname or abstract), and raw IP, packet, vsock or netlink sockets all bypassed the grant | Addressed inet sends are judged as connects; pathname Unix sockets need `fs.write` on the socket file; abstract names are reachable only when bound inside the caller's subtree of tasks; restricted tasks cannot create raw, packet, vsock or netlink sockets. Found by the guardscope path evaluation (experiments/after-approval, E5): 20/20 out-of-grant cases refused afterwards. Residual: `accept`ed connections are not stamped; `socketpair` ends inherited across the task boundary are not judged. |
+| T-17 | A task acts on processes outside its own subtree: kills or stops the Broker, `kill(-1)`s the system, renices or re-limits other processes, or copies a descriptor out of an unrestricted process with `pidfd_getfd` and uses it with that process's authority | High | `kill` and the queued-signal calls had no permission check at all; the scheduling, limit and process-group setters checked only credentials, which a root agent passes | `TaskAuthority::check_reach`: a restricted task reaches only its own task and tasks derived from it; group and broadcast signals skip unreachable members. Residual: reading another process's scheduling parameters, limits or ids is not judged. |
 
 ## Verification
 
 - `ut-tests/task.rs`: parsing, covering, narrowing, budgets, anchors, revocation
-  down the derivation chain, descriptor authority.
+  down the derivation chain, descriptor authority, reach limited to the
+  task's own subtree.
 - `ut-tests/syscall.rs`: the `agent_ctl` argument block and the unassigned part
   of the range.
 - `process/kprocess/ut-tests/task_authority.rs`: fork binding and install

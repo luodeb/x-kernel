@@ -47,8 +47,9 @@ repository root; this section records what the crate enforces and where.
   entry exists), removal (`check_remove`), rename and hard link (`check_move`,
   `check_link`), attribute changes (`check_setattr`), socket creation
   (`check_socket`), connect and addressed sends (literal peer), Unix socket
-  reach (`check_unix_path`, `check_unix_abstract`), setns (bundle membership)
-  and mmap (subtree budget). kvfs, knet, posix and kexec call
+  reach (`check_unix_path`, `check_unix_abstract`), setns (bundle membership),
+  mmap (subtree budget) and acting on another process (`check_reach`). kvfs,
+  knet, posix, kexec and ksyscall call
   in through `kvfs::OpenAccessPolicy` or `kprocess::TaskAuthority`; none of
   them names this crate.
 - **Namespace and attribute changes.** Creating or removing an entry writes
@@ -75,6 +76,20 @@ repository root; this section records what the crate enforces and where.
   and `sendto` share the check. Inet and Unix connects bind the descriptor's
   authority, so revoking cuts established flows of both kinds. `socketpair` is
   not judged.
+- **Other processes.** A restricted task reaches only processes of its own
+  task and of tasks derived from it (`check_reach`): Landlock's signal scope,
+  applied to every way one process acts on another. ksyscall asks before
+  `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo` and
+  `pidfd_send_signal`, before copying a descriptor out of another process
+  (`pidfd_getfd`), and before changing another process's scheduling
+  (`setpriority`, `sched_setaffinity`, `sched_setscheduler`, `sched_setparam`,
+  `sched_setattr`), its limits (`prlimit64` with a new limit) or its process
+  group (`setpgid`). A group or broadcast `kill` signals the members the caller
+  reaches and fails with `EPERM` only if it reaches none. Processes outside any
+  task, the Broker among them, run under the unrestricted authority and are
+  out of reach. Before this hook `kill` had no permission check at all, so a
+  task could signal the Broker or `kill(-1)` the system. Revocation does not
+  narrow reach: everything reachable is in the revoked subtree already.
 - **Revocation is chain-wide.** Every acquisition point asks
   `is_withdrawn_in_chain()`, so revoking a task also withdraws its
   descendants. `is_revoked()` is display-only.
@@ -91,7 +106,8 @@ repository root; this section records what the crate enforces and where.
   which `Files::get_file` refuses once the authority is withdrawn.
 - **Audit.** A fixed 128-entry ring (`record`) keeps derive, revoke, end and
   every refusal (`open`, `create`, `remove`, `rename`, `link`, `setattr`,
-  `socket`, `connect`, `unix`, `map`, `use`, ...). It is memory
+  `socket`, `connect`, `unix`, `map`, `use`, `reach` with the target pid,
+  ...). It is memory
   only; nothing is persisted.
 
 ## Private syscall range

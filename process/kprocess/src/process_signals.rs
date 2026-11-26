@@ -165,6 +165,42 @@ pub fn send_to_process_group(pgid: Pid, sig: Option<SignalInfo>) -> KResult<()> 
     Ok(())
 }
 
+/// Sends a signal to the members of a process group that `may_reach` admits.
+///
+/// This is `kill(2)` with a group target: a caller that may signal only some
+/// members signals those and skips the rest, and is refused only when it may
+/// signal none. Signals the kernel originates for a group (terminal job
+/// control) use [`send_to_process_group`], which asks nothing.
+///
+/// # Errors
+///
+/// Returns `KError::NoSuchProcess` for an absent group, the first refusal when
+/// `may_reach` admitted no member, and forwards delivery failures. Earlier
+/// members may already have received the signal.
+pub fn send_to_reachable_group_members(
+    pgid: Pid,
+    sig: Option<SignalInfo>,
+    may_reach: impl Fn(&Process) -> KResult<()>,
+) -> KResult<()> {
+    let group = lookup::process_group(pgid)?;
+    let mut first_refusal = None;
+    let mut is_any_reached = false;
+    for proc in group.processes() {
+        if let Err(refusal) = may_reach(&proc) {
+            first_refusal.get_or_insert(refusal);
+            continue;
+        }
+        is_any_reached = true;
+        if let Some(sig) = &sig {
+            send_to_process(proc.pid(), Some(sig.clone()))?;
+        }
+    }
+    match first_refusal {
+        Some(refusal) if !is_any_reached => Err(refusal),
+        _ => Ok(()),
+    }
+}
+
 /// Sends a signal to a thread.
 ///
 /// # Errors

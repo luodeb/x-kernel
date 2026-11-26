@@ -106,6 +106,7 @@ pub(crate) fn sys_sched_setaffinity(
 fn prepare_setaffinity_target(pid: i32, cpu_mask: &KCpuMask) -> KResult<KtaskRef> {
     let task = affinity_target(pid)?;
     let thread = task.try_as_thread().ok_or(KError::NoSuchProcess)?;
+    kprocess::task_authority::check_reach(thread.process())?;
     check_scheduler_owner_permission(&kprocess::current_cred(), &thread.real_cred())?;
     if cpu_mask.is_empty() {
         return Err(KError::InvalidInput);
@@ -288,6 +289,7 @@ pub(crate) fn sys_sched_setscheduler(
     let (policy, reset_on_fork) = split_reset_on_fork(policy)?;
 
     validate_scheduler_priority(policy, param.sched_priority)?;
+    kprocess::task_authority::check_reach(thread.process())?;
     let caller = kprocess::current_cred();
     check_setscheduler_permission(&caller, &thread.real_cred(), policy)?;
     let attr = update_live_sched_attr(&task, |live| {
@@ -349,6 +351,7 @@ pub(crate) fn sys_sched_setparam(pid: i32, param: UserConstPtr<()>) -> KResult<i
     let task = scheduler_target(pid)?;
     let thread = task.try_as_thread().ok_or(KError::NoSuchProcess)?;
     let param = param.cast::<SchedParam>().read_vm()?;
+    kprocess::task_authority::check_reach(thread.process())?;
     let caller = kprocess::current_cred();
     let target_cred = thread.real_cred();
     update_live_sched_attr(&task, |attr| {
@@ -437,6 +440,7 @@ pub(crate) fn sys_sched_setattr(pid: i32, uattr: UserConstPtr<u8>, flags: u32) -
     } else {
         None
     };
+    kprocess::task_authority::check_reach(thread.process())?;
     let caller = kprocess::current_cred();
     check_setscheduler_permission(&caller, &thread.real_cred(), policy)?;
 
@@ -906,6 +910,7 @@ fn check_setpriority_permission(
 
 fn set_task_nice(task: &KtaskRef, nice: NiceValue, caller: &Cred) -> KResult<()> {
     let thread = task.try_as_thread().ok_or(KError::NoSuchProcess)?;
+    kprocess::task_authority::check_reach(thread.process())?;
     check_setpriority_permission(caller, &thread.real_cred(), thread.nice(), nice)?;
     thread.set_nice(nice);
     if !ktask::set_task_prio(task, nice.fair_scheduler_priority()) {

@@ -268,6 +268,44 @@ fn the_boot_task_cannot_be_revoked() {
     );
 }
 
+/// A restricted task reaches the processes of its own task and of tasks derived
+/// from it, never an ancestor's, a sibling's, or one outside every task.
+#[def_test]
+fn a_task_reaches_only_its_own_subtree() {
+    let parent = restricted("fs.read /");
+    let child = parent.derive("fs.read /").expect("derive child").task;
+    let sibling = restricted("fs.read /");
+    let refused = Err(kerrno::KError::OperationNotPermitted);
+
+    assert!(parent.check_reach(&*parent as &dyn TaskAuthority, 7).is_ok());
+    assert!(parent.check_reach(&*child as &dyn TaskAuthority, 7).is_ok());
+    assert_eq!(child.check_reach(&*parent as &dyn TaskAuthority, 7), refused);
+    assert_eq!(parent.check_reach(&*sibling as &dyn TaskAuthority, 7), refused);
+    assert_eq!(
+        parent.check_reach(&kprocess::UnrestrictedAuthority, 7),
+        refused
+    );
+    assert!(
+        AgentTaskIdentity::system()
+            .check_reach(&*parent as &dyn TaskAuthority, 7)
+            .is_ok()
+    );
+}
+
+/// Revoking a task does not take its own subtree out of reach: a revoked shell
+/// can still stop and wait out its children.
+#[def_test]
+fn a_revoked_task_still_reaches_its_own_subtree() {
+    let parent = restricted("fs.read /");
+    let child = parent.derive("fs.read /").expect("derive child").task;
+    parent.revoke().expect("revoke");
+    assert!(parent.check_reach(&*child as &dyn TaskAuthority, 7).is_ok());
+    assert_eq!(
+        parent.check_reach(&kprocess::UnrestrictedAuthority, 7),
+        Err(kerrno::KError::OperationNotPermitted)
+    );
+}
+
 /// A scratch tree under the kernel root, named by `tag` so tests do not share
 /// state and a rerun on the same disk image reuses what is already there:
 ///

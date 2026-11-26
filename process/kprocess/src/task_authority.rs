@@ -74,6 +74,12 @@ pub trait TaskAuthority: Any + Send + Sync {
 
     /// Judges mapping `additional` more bytes.
     fn check_memory(&self, additional: u64) -> KResult<()>;
+
+    /// Judges acting on another process, `target_pid`, that runs under
+    /// `target`: sending it a signal, changing its scheduling or resource
+    /// limits, moving it to another process group, or copying one of its
+    /// descriptors. A process acting on itself is never asked.
+    fn check_reach(&self, target: &dyn TaskAuthority, target_pid: u32) -> KResult<()>;
 }
 
 /// The authority of the boot task: everything is allowed.
@@ -133,6 +139,10 @@ impl TaskAuthority for UnrestrictedAuthority {
     fn check_memory(&self, _additional: u64) -> KResult<()> {
         Ok(())
     }
+
+    fn check_reach(&self, _target: &dyn TaskAuthority, _target_pid: u32) -> KResult<()> {
+        Ok(())
+    }
 }
 
 /// The calling process's authority, or `None` for a kernel task, which has no
@@ -170,6 +180,24 @@ pub fn check_unix_path(path: &kvfs::Path) -> KResult<()> {
 /// [`TaskAuthority::check_unix_abstract`] for the calling process.
 pub fn check_unix_abstract(binder: Option<&dyn TaskAuthority>) -> KResult<()> {
     current_authority().map_or(Ok(()), |authority| authority.check_unix_abstract(binder))
+}
+
+/// [`TaskAuthority::check_reach`] for the calling process acting on `target`.
+///
+/// A process always reaches itself, so signals a program sends its own threads
+/// (`raise`, runtime preemption) cost one pointer comparison.
+pub fn check_reach(target: &crate::Process) -> KResult<()> {
+    let task_ref = current();
+    let Some(thread) = task_ref.try_as_thread() else {
+        return Ok(());
+    };
+    let caller = thread.process();
+    if core::ptr::eq(caller.as_ref(), target) {
+        return Ok(());
+    }
+    caller
+        .task_authority()
+        .check_reach(target.task_authority().as_ref(), target.pid())
 }
 
 /// [`TaskAuthority::descriptor_authority`] for the calling process.

@@ -69,6 +69,7 @@ pub(crate) fn sys_setpgid(pid: i32, pgid: i32) -> KResult<isize> {
     } else {
         kprocess::job_control::target_process(pid as Pid)?
     };
+    kprocess::task_authority::check_reach(&proc)?;
     let target_pid = proc.pid();
     let pgid = if pgid == 0 { target_pid } else { pgid as Pid };
 

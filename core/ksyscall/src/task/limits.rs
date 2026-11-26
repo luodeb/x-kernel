@@ -24,6 +24,9 @@ pub(crate) fn sys_prlimit64(
         .map(|value| value.read_vm())
         .transpose()?;
     let process = kprocess::resource_limits::target_process(pid)?;
+    if new_limit.is_some() {
+        kprocess::task_authority::check_reach(&process)?;
+    }
     let resources = process.resources()?;
     // Return the pair replaced by this update, even when another thread updates
     // the same resource. A rejected update must not overwrite the output buffer.

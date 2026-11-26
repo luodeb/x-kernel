@@ -1684,15 +1684,8 @@ impl TaskAuthority for AgentTaskIdentity {
             record(self, "unix", 0, false);
             return Err(KError::PermissionDenied);
         }
-        if self.is_unrestricted() {
+        if self.is_unrestricted() || self.is_self_or_ancestor_of(binder) {
             return Ok(());
-        }
-        let mut bound_by = binder.and_then(|binder| (binder as &dyn Any).downcast_ref::<Self>());
-        while let Some(task) = bound_by {
-            if core::ptr::eq(task, self) {
-                return Ok(());
-            }
-            bound_by = task.parent.as_deref();
         }
         record(self, "unix", 0, false);
         Err(KError::PermissionDenied)
@@ -1712,6 +1705,25 @@ impl TaskAuthority for AgentTaskIdentity {
         }
         record(self, "setns", 0, false);
         Err(KError::PermissionDenied)
+    }
+
+    /// A restricted task reaches only processes of its own task and of tasks
+    /// derived from it: Landlock's signal scope, applied as well to the other
+    /// ways one process acts on another (scheduling, limits, process group,
+    /// copying a descriptor). Processes outside any task run under the
+    /// unrestricted authority, which no restricted task derives, so the Broker
+    /// and the rest of the system are out of reach.
+    ///
+    /// Revocation does not narrow this. Everything it could reach is in the
+    /// revoked subtree already, so reaching it gains nothing, and refusing
+    /// would leave a revoked shell unable to stop or wait out its own children.
+    fn check_reach(&self, target: &dyn TaskAuthority, target_pid: u32) -> KResult<()> {
+        if self.is_unrestricted() || self.is_self_or_ancestor_of(Some(target)) {
+            return Ok(());
+        }
+        record(self, "reach", u64::from(target_pid), false);
+        warn!("agent task {}: pid {target_pid} is outside its subtree; refused", self.id);
+        Err(KError::OperationNotPermitted)
     }
 
     /// Enforces the memory limit against what the subtree has mapped **right
@@ -1859,6 +1871,19 @@ fn check_change(
 }
 
 impl AgentTaskIdentity {
+    /// Whether `other` is this task or a task derived from it. An authority
+    /// that is not a task (the unrestricted one) never is.
+    fn is_self_or_ancestor_of(&self, other: Option<&dyn TaskAuthority>) -> bool {
+        let mut task = other.and_then(|other| (other as &dyn Any).downcast_ref::<Self>());
+        while let Some(entry) = task {
+            if core::ptr::eq(entry, self) {
+                return true;
+            }
+            task = entry.parent.as_deref();
+        }
+        false
+    }
+
     /// Judges one change to `object` by this task.
     ///
     /// A withdrawn task is refused everything, before its grants are consulted;

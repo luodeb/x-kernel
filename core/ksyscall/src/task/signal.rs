@@ -10,7 +10,7 @@ use kerrno::{KError, KResult, LinuxError};
 use kfd_objects::signalfd::{Signalfd, SignalfdFlags};
 use khal::uspace::UserContext;
 use kpoll::PollRegistrations;
-use kprocess::Pid;
+use kprocess::{AsThread, Pid};
 use ksignal::{SignalInfo, SignalSet, SignalStack, Signo};
 use linux_raw_sys::general::{
     MINSIGSTKSZ, O_NONBLOCK, O_RDWR, SI_TKILL, SI_USER, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK,
@@ -138,7 +138,28 @@ fn translate_caller_pid(pid: Pid) -> KResult<Pid> {
     kprocess::Process::resolve_pid_in_namespace(pid, &observer).ok_or(KError::NoSuchProcess)
 }
 
+/// Refuses signalling the process `pid` (root space) unless the caller's
+/// authority reaches it.
+fn check_reach_process(pid: Pid) -> KResult<()> {
+    let target = kprocess::pidfd::open_target_process(pid)?;
+    kprocess::task_authority::check_reach(&target)
+}
+
+/// Refuses signalling the thread `tid` unless the caller's authority reaches
+/// its process. A task without a thread is left to the send path to report.
+fn check_reach_thread(tid: Pid) -> KResult<()> {
+    let task = kprocess::scheduler::task_by_tid(tid)?;
+    match task.try_as_thread() {
+        Some(thread) => kprocess::task_authority::check_reach(thread.process()),
+        None => Ok(()),
+    }
+}
+
 /// Sends a signal to a process or process group.
+///
+/// Every target is subject to [`kprocess::task_authority::check_reach`]: a
+/// group or broadcast target signals the members the caller reaches and skips
+/// the others, and fails with `EPERM` only when it reaches none.
 ///
 /// See <https://man7.org/linux/man-pages/man2/kill.2.html>.
 pub(crate) fn sys_kill(pid: i32, signo: u32) -> KResult<isize> {
@@ -148,18 +169,28 @@ pub(crate) fn sys_kill(pid: i32, signo: u32) -> KResult<isize> {
     match pid {
         1.. => {
             let pid = translate_caller_pid(pid as _)?;
+            check_reach_process(pid)?;
             kprocess::process_signals::send_to_process(pid, sig)?
         }
         0 => {
             let pgid = kprocess::current_user_thread().process().group().pgid();
-            kprocess::process_signals::send_to_process_group(pgid, sig)?;
+            kprocess::process_signals::send_to_reachable_group_members(
+                pgid,
+                sig,
+                kprocess::task_authority::check_reach,
+            )?;
         }
         -1 => {
             let current_pid = kprocess::current_user_thread().pid();
             let mut first_error = None;
+            let mut is_any_reached = false;
             let targets = kprocess::process_signals::broadcast_process_targets(current_pid);
 
             for proc in &targets {
+                if kprocess::task_authority::check_reach(proc).is_err() {
+                    continue;
+                }
+                is_any_reached = true;
                 if let Err(err) =
                     kprocess::process_signals::send_to_process(proc.pid(), sig.clone())
                 {
@@ -173,13 +204,20 @@ pub(crate) fn sys_kill(pid: i32, signo: u32) -> KResult<isize> {
             if targets.is_empty() {
                 return Err(KError::NoSuchProcess);
             }
+            if !is_any_reached {
+                return Err(KError::OperationNotPermitted);
+            }
             if let Some(err) = first_error {
                 return Err(err);
             }
         }
         ..-1 => {
             let pgid = pid.checked_neg().ok_or(KError::InvalidInput)? as Pid;
-            kprocess::process_signals::send_to_process_group(pgid, sig)?;
+            kprocess::process_signals::send_to_reachable_group_members(
+                pgid,
+                sig,
+                kprocess::task_authority::check_reach,
+            )?;
         }
     }
     Ok(0)
@@ -190,6 +228,7 @@ pub(crate) fn sys_kill(pid: i32, signo: u32) -> KResult<isize> {
 /// See <https://man7.org/linux/man-pages/man2/tkill.2.html>.
 pub(crate) fn sys_tkill(tid: Pid, signo: u32) -> KResult<isize> {
     let sig = make_siginfo(signo, SI_TKILL)?;
+    check_reach_thread(tid)?;
     kprocess::process_signals::send_to_thread(None, tid, sig)?;
     Ok(0)
 }
@@ -200,6 +239,7 @@ pub(crate) fn sys_tkill(tid: Pid, signo: u32) -> KResult<isize> {
 pub(crate) fn sys_tgkill(tgid: Pid, tid: Pid, signo: u32) -> KResult<isize> {
     let sig = make_siginfo(signo, SI_TKILL)?;
     let tgid = translate_caller_pid(tgid)?;
+    check_reach_thread(tid)?;
     kprocess::process_signals::send_to_thread(Some(tgid), tid, sig)?;
     Ok(0)
 }
@@ -237,6 +277,7 @@ pub(crate) fn sys_rt_sigqueueinfo(
 ) -> KResult<isize> {
     let tgid = translate_caller_pid(tgid)?;
     let sig = make_queue_signal_info(tgid, signo, sig)?;
+    check_reach_process(tgid)?;
     kprocess::process_signals::send_to_process(tgid, sig)?;
     Ok(0)
 }
@@ -252,6 +293,7 @@ pub(crate) fn sys_rt_tgsigqueueinfo(
 ) -> KResult<isize> {
     let tgid = translate_caller_pid(tgid)?;
     let sig = make_queue_signal_info(tgid, signo, sig)?;
+    check_reach_thread(tid)?;
     kprocess::process_signals::send_to_thread(Some(tgid), tid, sig)?;
     Ok(0)
 }

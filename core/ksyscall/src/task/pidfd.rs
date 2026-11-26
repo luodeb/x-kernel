@@ -38,6 +38,9 @@ pub(crate) fn sys_pidfd_getfd(pidfd: i32, target_fd: i32, flags: u32) -> KResult
 
     let pidfd_file = kprocess::current_files().get_file(pidfd)?;
     let pidfd = PidFd::from_file(&pidfd_file)?;
+    // The copied file keeps the authority it was opened under; taken from a
+    // process the caller does not reach, it would carry more than the caller.
+    kprocess::task_authority::check_reach(pidfd.live_process()?)?;
     let file = pidfd.get_file(target_fd)?;
     kprocess::current_files()
         .add_file(file, true)
@@ -61,6 +64,7 @@ pub(crate) fn sys_pidfd_send_signal(
     let pid = process.pid();
 
     let sig = make_queue_signal_info(pid, signo, sig)?;
+    kprocess::task_authority::check_reach(process)?;
     kprocess::process_signals::send_to_process_ref(process, sig)?;
     Ok(0)
 }

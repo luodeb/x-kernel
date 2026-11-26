@@ -65,6 +65,10 @@ impl TaskAuthority for Narrow {
     fn check_memory(&self, _additional: u64) -> KResult<()> {
         Err(KError::NoMemory)
     }
+
+    fn check_reach(&self, _target: &dyn TaskAuthority, _target_pid: u32) -> KResult<()> {
+        Err(KError::OperationNotPermitted)
+    }
 }
 
 fn fork_config() -> crate::ProcessForkConfig {
