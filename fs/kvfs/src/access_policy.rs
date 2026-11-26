@@ -198,12 +198,17 @@ pub fn check_open_access(path: &Path, access: OpenAccess) -> KResult<Option<Arc<
     }
 }
 
-/// Consults the registered policy before `O_CREAT` creates `name` in `parent`.
+/// Consults the registered policy before `O_CREAT` creates `name` in `parent`,
+/// and before any other entry is created on a user's behalf.
+///
+/// The by-name creators in `namei` call this themselves. Code outside kvfs
+/// that creates an entry through [`Path::mknod`] and friends (a Unix socket
+/// bind creates its socket file that way) must call it first.
 ///
 /// # Errors
 ///
 /// Forwards the policy's verdict.
-pub(crate) fn check_create_access(parent: &Path, name: &str) -> KResult<()> {
+pub fn check_create_access(parent: &Path, name: &str) -> KResult<()> {
     let policy = OPEN_ACCESS_POLICY.read().clone();
     match policy {
         Some(policy) => policy.check_create(parent, name),

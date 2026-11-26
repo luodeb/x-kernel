@@ -254,6 +254,12 @@ fn create_bind_location(
     let (parent, name) = Filename::new(path)
         .parent_at(root, pwd, LookupIntent::Open, cred)?
         .into_normal()?;
+    // `Path::mknod` is below the by-name creators that ask the open policy, so
+    // the socket file's entry is judged here, as `mknod(2)` would judge it.
+    // An existing name keeps reporting `EADDRINUSE` first.
+    if parent.child(&name).is_err() {
+        kvfs::check_create_access(&parent, &name)?;
+    }
     parent
         .mknod(&name, NodeType::Socket, mode, DeviceId::default(), cred)
         .map_err(|error| {
