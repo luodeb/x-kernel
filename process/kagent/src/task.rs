@@ -403,7 +403,21 @@ fn parse_peer(target: &str) -> Option<(IpAddr, u16)> {
 /// resolve either. The caller drops such an entry: a grant that cannot be bound
 /// to an object would have to be checked by name, which is what this design
 /// exists to avoid.
-fn resolve_anchor(name: &str) -> Option<Anchor> {
+///
+/// Inside an active transaction the caller sees the staged copy, but every
+/// check maps the object it judges back to the real workspace first
+/// (`Transaction::logical_path`). The anchor is mapped the same way, so a task
+/// derived by a process already working in the staged copy names the same
+/// objects its checks will compare against.
+fn resolve_anchor(name: &str, transaction: Option<&Arc<ktxn::Transaction>>) -> Option<Anchor> {
+    let logical = |path: VfsPath| match transaction {
+        Some(transaction) => transaction
+            .logical_path(&path)
+            .ok()
+            .flatten()
+            .unwrap_or(path),
+        None => path,
+    };
     let fs = kprocess::current_fs_context();
     let cred = kprocess::current_cred();
     let (root, pwd) = {
@@ -414,14 +428,14 @@ fn resolve_anchor(name: &str) -> Option<Anchor> {
     if let Ok(path) =
         filename.lookup_at(&root, &pwd, LookupIntent::Open, LookupFlags::empty(), &cred)
     {
-        return Some(Anchor::node(&path));
+        return Some(Anchor::node(&logical(path)));
     }
     // Nothing there yet (`fs.write` on a file that will be created): anchor the
     // containing directory and the final name -- the pair `lookup` compares.
     let found = filename
         .parent_at(&root, &pwd, LookupIntent::Open, &cred)
         .ok()?;
-    let parent = found.parent().clone();
+    let parent = logical(found.parent().clone());
     let name = alloc::string::String::from(found.name());
     Some(Anchor::entry(&parent, &name))
 }
@@ -1346,13 +1360,14 @@ impl AgentTaskIdentity {
                 .map(|(index, cap)| (index, cap.target.clone()))
                 .collect()
         };
+        let transaction = self.active_transaction();
         let resolved: Vec<ResolvedTarget> = pending
             .into_iter()
             .map(|(index, target)| {
                 let is_net = !target.contains('/');
                 (
                     index,
-                    resolve_anchor(&target),
+                    resolve_anchor(&target, transaction.as_ref()),
                     is_net.then(|| parse_peer(&target)).flatten(),
                 )
             })

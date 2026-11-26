@@ -243,8 +243,14 @@ directory** when it is renamed, and a different directory that takes the name
 counts, which is exactly how the userspace supervisor was defeated
 (`agent-task-demo --kernel-read` reproduces it in the guest).
 
-Three details:
+Four details:
 
+- Inside an active transaction, resolution goes through
+  `Transaction::logical_path` first. Every check maps the object it judges
+  back to the real workspace before comparing; a task derived by a process
+  already working in the staged copy (the Broker worker deriving a per-call
+  task) would otherwise bind its anchors to staged objects that no check ever
+  compares against, and be denied everything.
 - `O_PATH` descriptors are exempt. They carry no read or write right in Linux,
   and the object behind one is only reachable through another open, which is
   checked again.
