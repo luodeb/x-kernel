@@ -206,7 +206,7 @@ is unrestricted; a denial answers `VfsError::OperationNotPermitted` (`EPERM`).
 ### Open-access policy and descriptor authority (reverse injection)
 
 kvfs defines `OpenAccessPolicy` and `Authority` in `src/access_policy.rs`;
-`kprocess` implements both for Agent Tasks and registers the policy at boot
+`kagent` implements both for Agent Tasks and registers the policy at boot
 (`register_open_access_policy`). kvfs never names the task type.
 
 - `check_create(parent, name)` runs in `lookup_open` **before** `O_CREAT`
@@ -250,7 +250,8 @@ kvfs defines `OpenAccessPolicy` and `Authority` in `src/access_policy.rs`;
   non-recording variant for bookkeeping.
 - `AddressSpace::zap_mappings` drops every page-table entry of the file's
   shared mappings in all address spaces (VMAs and page cache stay); the next
-  access faults and meets the re-check. kprocess calls it on revocation.
+  access faults and meets the re-check. kagent calls it on revocation, for the
+  files its `Authority::note_shared_mapping` hook indexed at `mmap`.
 
 With no policy registered, opens, namespace changes and attribute changes are
 unrestricted and no authority is stamped.

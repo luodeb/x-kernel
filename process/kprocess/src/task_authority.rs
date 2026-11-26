@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
+// See LICENSES for license details.
+
+//! The authority a process runs under.
+//!
+//! Every [`Process`](crate::Process) carries one [`TaskAuthority`]. The process
+//! layer only asks it whether a fork may happen, what to bind into a child,
+//! and whether one authority covers another. The enforcement points outside
+//! kprocess (exec, connect, socket, setns, mmap) call through the same object,
+//! so the policy behind them lives in the crate that implements it (`kagent`),
+//! and nothing here names that crate.
+//!
+//! Every method defaults to "unrestricted", which is all
+//! [`UnrestrictedAuthority`] is: the authority the boot task starts with and
+//! every process inherits until something narrower is installed.
+
+use alloc::sync::Arc;
+use core::{any::Any, net::IpAddr};
+
+use kerrno::KResult;
+use ktask::current;
+
+use crate::AsThread;
+
+/// What a process may do on behalf of whoever delegated to it.
+///
+/// Implementations must be monotone: anything they allow must also be allowed
+/// by the authority they were derived from, which is what lets a child inherit
+/// its parent's object verbatim. Each `check_*` returns `Ok` to allow; its error
+/// is the caller's syscall result, unchanged.
+pub trait TaskAuthority: Any + Send + Sync {
+    /// Upcasts for implementations that need their concrete type back.
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
+
+    /// Whether `self` already permits everything `other` permits; the one
+    /// check that guards installing `other` on a process running under `self`.
+    fn covers(&self, other: &dyn TaskAuthority) -> bool;
+
+    /// Charges one new process to `self` before a fork creates anything.
+    fn charge_fork(&self) -> KResult<()> {
+        Ok(())
+    }
+
+    /// The cgroup a process bound to `self` must be moved into.
+    fn cgroup(&self) -> Option<Arc<kcgroup::Cgroup>> {
+        None
+    }
+
+    /// The namespace bundle, and the filesystem context that goes with it, a
+    /// process created under `self` must start in.
+    fn child_namespaces(&self) -> Option<(Arc<kns::NsProxy>, Option<fs_context::FsStruct>)> {
+        None
+    }
+
+    /// The authority to stamp on a descriptor obtained under `self`, so later
+    /// uses re-check it; `None` when there is nothing to re-check.
+    fn descriptor_authority(self: Arc<Self>) -> Option<Arc<dyn kvfs::Authority>> {
+        None
+    }
+
+    /// Judges executing the already-opened `image`.
+    fn check_exec(&self, _image: &kvfs::VfsFile) -> KResult<()> {
+        Ok(())
+    }
+
+    /// Judges reaching the inet `peer`, by `connect` or an addressed send.
+    fn check_connect(&self, _peer: (IpAddr, u16)) -> KResult<()> {
+        Ok(())
+    }
+
+    /// Judges creating a socket of `family` and `ty`.
+    fn check_socket(&self, _family: u32, _ty: u32) -> KResult<()> {
+        Ok(())
+    }
+
+    /// Judges reaching the Unix socket file at `path`.
+    fn check_unix_path(&self, _path: &kvfs::Path) -> KResult<()> {
+        Ok(())
+    }
+
+    /// Judges reaching an abstract Unix socket bound under `binder`.
+    fn check_unix_abstract(&self, _binder: Option<&dyn TaskAuthority>) -> KResult<()> {
+        Ok(())
+    }
+
+    /// Judges joining the namespace `target` with `setns`.
+    fn check_setns(&self, _target: &kns::NsFd) -> KResult<()> {
+        Ok(())
+    }
+
+    /// Judges mapping `additional` more bytes.
+    fn check_memory(&self, _additional: u64) -> KResult<()> {
+        Ok(())
+    }
+}
+
+/// The authority of the boot task: everything is allowed.
+pub struct UnrestrictedAuthority;
+
+impl TaskAuthority for UnrestrictedAuthority {
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+
+    fn covers(&self, _other: &dyn TaskAuthority) -> bool {
+        true
+    }
+}
+
+/// The calling process's authority, or `None` for a kernel task, which has no
+/// process and is never judged.
+pub fn current_authority() -> Option<Arc<dyn TaskAuthority>> {
+    let task_ref = current();
+    let thread = task_ref.try_as_thread()?;
+    Some(thread.process().task_authority())
+}
+
+/// [`TaskAuthority::check_exec`] for the calling process.
+///
+/// # Errors
+///
+/// As the trait method; the `check_*` helpers below follow the same rule.
+pub fn check_exec(image: &kvfs::VfsFile) -> KResult<()> {
+    current_authority().map_or(Ok(()), |authority| authority.check_exec(image))
+}
+
+/// [`TaskAuthority::check_connect`] for the calling process.
+pub fn check_connect(peer: (IpAddr, u16)) -> KResult<()> {
+    current_authority().map_or(Ok(()), |authority| authority.check_connect(peer))
+}
+
+/// [`TaskAuthority::check_socket`] for the calling process.
+pub fn check_socket(family: u32, ty: u32) -> KResult<()> {
+    current_authority().map_or(Ok(()), |authority| authority.check_socket(family, ty))
+}
+
+/// [`TaskAuthority::check_unix_path`] for the calling process.
+pub fn check_unix_path(path: &kvfs::Path) -> KResult<()> {
+    current_authority().map_or(Ok(()), |authority| authority.check_unix_path(path))
+}
+
+/// [`TaskAuthority::check_unix_abstract`] for the calling process.
+pub fn check_unix_abstract(binder: Option<&dyn TaskAuthority>) -> KResult<()> {
+    current_authority().map_or(Ok(()), |authority| authority.check_unix_abstract(binder))
+}
+
+/// [`TaskAuthority::descriptor_authority`] for the calling process.
+pub fn current_descriptor_authority() -> Option<Arc<dyn kvfs::Authority>> {
+    current_authority()?.descriptor_authority()
+}
+
+unittest::path_mod_test!(task_authority_tests, "../ut-tests/task_authority.rs");

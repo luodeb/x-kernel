@@ -73,7 +73,7 @@ pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> KResult<isize> {
 
     // A restricted agent task may only hold sockets whose outbound paths are
     // judged against its grants: TCP/UDP over IPv4, and Unix sockets.
-    kprocess::agent_task::check_socket(domain, ty)?;
+    kprocess::task_authority::check_socket(domain, ty)?;
 
     let cred = kprocess::current_cred();
     // Create the appropriate socket type based on domain and type
@@ -217,7 +217,7 @@ pub fn sys_connect(fd: i32, addr: UserConstPtr<sockaddr>, addrlen: u32) -> KResu
         &kprocess::current_cred(),
     )?;
     // Stamp it so revoking the task also cuts the established flow.
-    if judged && let Some(authority) = kprocess::agent_task::current_authority() {
+    if judged && let Some(authority) = kprocess::task_authority::current_descriptor_authority() {
         file.bind_authority(authority);
     }
 

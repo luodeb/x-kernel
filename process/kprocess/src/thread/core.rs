@@ -323,16 +323,15 @@ impl Thread {
         self.prepare_process_fork_with(config, None)
     }
 
-    /// Prepares a fork that is born bound to `agent_task`.
+    /// Prepares a fork that is born bound to `task_authority`.
     ///
-    /// `agent_task` must already have been proved to be covered by the caller's
-    /// own identity; the caller does that check before the child exists,
-    /// because after the child is attached to the tree there is nothing left to
+    /// The caller must already have proved that its own authority covers
+    /// `task_authority`: once the child is attached there is nothing left to
     /// check it against without leaking a half-built child on failure.
     pub fn prepare_process_fork_with(
         &self,
         config: ProcessForkConfig,
-        agent_task: Option<Arc<crate::agent_task::AgentTaskIdentity>>,
+        task_authority: Option<Arc<dyn crate::task_authority::TaskAuthority>>,
     ) -> KResult<PreparedUserClone> {
         let _transaction = self.process.cgroup_transaction();
         let charge = self.cgroup.reserve_child()?;
@@ -342,7 +341,7 @@ impl Thread {
         fork_process_runtime(
             &self.process_runtime(),
             config,
-            agent_task,
+            task_authority,
             |process_runtime, task_number| {
                 let thread = Self::new_with_charge(
                     process_runtime.process().clone(),

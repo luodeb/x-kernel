@@ -50,8 +50,7 @@ ktimer.workspace = true
 bitflags.workspace = true
 linux-raw-sys = { workspace = true, features = ["general", "ioctl", "loop_device"] }
 kprocess.workspace = true
-koverlay.workspace = true
-ktxn.workspace = true
+kagent.workspace = true
 kseccomp.workspace = true
 krlimit.workspace = true
 ksignal.workspace = true

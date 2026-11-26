@@ -1,0 +1,42 @@
+[package]
+name = "kagent"
+description = "Agent Task: delegated, revocable authority as a kernel object, and its agent_ctl syscall"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[package.metadata.cargo-shear]
+# unittest_support is used by cfg(unittest) tests under ut-tests/, which
+# cargo-shear ignores.
+ignored = ["unittest_support"]
+
+[dependencies]
+anon_inodefs.workspace = true
+fs_context.workspace = true
+kcgroup.workspace = true
+kcred.workspace = true
+kerrno.workspace = true
+klazy.workspace = true
+klogger.workspace = true
+knet.workspace = true
+kns.workspace = true
+koverlay.workspace = true
+kprocess.workspace = true
+ksignal.workspace = true
+kspin = { workspace = true }
+ksync.workspace = true
+ktask.workspace = true
+ktxn.workspace = true
+kuaccess.workspace = true
+kvfs.workspace = true
+macros.workspace = true
+posix-types.workspace = true
+sha2.workspace = true
+unittest.workspace = true
+unittest_support.workspace = true
+
+[lints]
+workspace = true

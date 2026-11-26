@@ -2157,6 +2157,35 @@ name = "kaddr_layout"
 version = "0.3.0-dev"
 
 [[package]]
+name = "kagent"
+version = "0.3.0-dev"
+dependencies = [
+ "anon_inodefs",
+ "fs_context",
+ "kcgroup",
+ "kcred",
+ "kerrno",
+ "klazy",
+ "klogger",
+ "knet",
+ "kns",
+ "koverlay",
+ "kprocess",
+ "ksignal",
+ "kspin",
+ "ksync",
+ "ktask",
+ "ktxn",
+ "kuaccess",
+ "kvfs",
+ "macros",
+ "posix-types",
+ "sha2 0.11.1",
+ "unittest",
+ "unittest_support",
+]
+
+[[package]]
 name = "kalloc"
 version = "0.3.0-dev"
 dependencies = [
@@ -3157,16 +3186,13 @@ dependencies = [
  "ktask",
  "ktime_types",
  "ktimer",
- "ktxn",
  "kvfs",
  "lazyinit",
  "linked_list_r4l",
  "linux_sysno",
- "macros",
  "memaddr",
  "memspace",
  "posix-types",
- "sha2 0.11.1",
  "tee_task_iface",
  "tipc_handle",
  "unittest",
@@ -3414,6 +3440,7 @@ dependencies = [
  "bitflags 2.13.2",
  "entropy",
  "kaddr_layout",
+ "kagent",
  "kalloc",
  "karch",
  "kbuild_config",
@@ -3429,7 +3456,6 @@ dependencies = [
  "klogger",
  "knet",
  "kns",
- "koverlay",
  "kpoll",
  "kprocess",
  "krlimit",
@@ -3441,7 +3467,6 @@ dependencies = [
  "ktime_types",
  "ktimer",
  "ktty",
- "ktxn",
  "kuaccess",
  "kvfs",
  "linux-raw-sys",

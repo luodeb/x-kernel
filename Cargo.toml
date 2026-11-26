@@ -191,6 +191,7 @@ kcgroup = { path = "process/kcgroup" }
 kns = { path = "process/kns" }
 ktimer = { path = "process/ktimer" }
 kprocess = { path = "process/kprocess" }
+kagent = { path = "process/kagent" }
 osvm = { path = "process/osvm" }
 
 # Internal: POSIX ABI compatibility

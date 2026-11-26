@@ -458,19 +458,6 @@ impl NsProxy {
         })
     }
 
-    /// Builds a proxy with the namespace pinned by `replacement` swapped into
-    /// the matching slot, used by `setns(2)`.
-    ///
-    /// Only the namespace field whose type matches [`NsFd::ns_type`] is
-    /// replaced; every other reference is shared with the current proxy.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`UnshareError::Unsupported`] for `User` and `Cgroup`
-    /// namespaces, whose underlying tables are not isolated yet; switching
-    /// only the namespace reference would create pseudo-isolation. A `Net`
-    /// slot swaps in the target `NetNamespace`; the syscall path materializes
-    /// its protocol stack via `knet::netns::ensure_stack`.
     /// Whether `target` is one of the namespace objects in this bundle.
     ///
     /// Identity is by object, not by name or number: joining "the net
@@ -487,6 +474,19 @@ impl NsProxy {
         }
     }
 
+    /// Builds a proxy with the namespace pinned by `replacement` swapped into
+    /// the matching slot, used by `setns(2)`.
+    ///
+    /// Only the namespace field whose type matches [`NsFd::ns_type`] is
+    /// replaced; every other reference is shared with the current proxy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnshareError::Unsupported`] for `User` and `Cgroup`
+    /// namespaces, whose underlying tables are not isolated yet; switching
+    /// only the namespace reference would create pseudo-isolation. A `Net`
+    /// slot swaps in the target `NetNamespace`; the syscall path materializes
+    /// its protocol stack via `knet::netns::ensure_stack`.
     pub fn with_namespace(&self, replacement: &NsFd) -> Result<Arc<Self>, UnshareError> {
         if matches!(replacement, NsFd::User(_) | NsFd::Cgroup(_)) {
             return Err(UnshareError::Unsupported);

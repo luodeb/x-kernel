@@ -5,10 +5,10 @@
 //! Agent task identity.
 //!
 //! This is the object Linux does not have: a task that owns a capability set,
-//! knows its parent, and can only ever be narrowed. It is attached to
-//! [`Process`](crate::Process) as a **non-optional** field, so a process cannot
-//! exist without one and a fork cannot forget to derive it -- the invariant is
-//! a property of the type, not of a code review.
+//! knows its parent, and can only ever be narrowed. A process carries it as its
+//! [`TaskAuthority`], a **non-optional** field of [`Process`], so a process
+//! cannot exist without one and a fork cannot forget to derive it -- the
+//! invariant is a property of the type, not of a code review.
 //!
 //! Capabilities are written as text, one per line, in the same grammar the
 //! userspace prototype uses:
@@ -34,13 +34,16 @@ use alloc::{
     vec::Vec,
 };
 use core::{
+    any::Any,
     net::IpAddr,
     sync::atomic::{AtomicU8, AtomicU64, Ordering},
 };
 
 use kerrno::{KError, KResult};
+use kprocess::{AsThread, Process, TaskAuthority};
 use kspin::SpinNoIrq;
 use ksync::static_lock;
+use ktask::current;
 use kvfs::{
     Authority, Filename, LookupFlags, LookupIntent, OpenAccess, OpenAccessPolicy, Path as VfsPath,
     SuperBlock, VfsFile,
@@ -109,59 +112,9 @@ pub fn identity_of(file: &VfsFile) -> KResult<String> {
 /// Returns `KError::Unsupported` outside a user thread: a kernel task has no
 /// agent task to describe.
 pub fn describe_current() -> KResult<String> {
-    use ktask::current;
-
-    use crate::AsThread;
-
-    let task_ref = current();
-    let Some(thread) = task_ref.try_as_thread() else {
-        return Err(KError::Unsupported);
-    };
-    Ok(thread.process().agent_task().describe())
-}
-
-/// Enforces `fs.exec` for the calling process against `file`.
-///
-/// An unrestricted task (the boot task and everything it has not narrowed)
-/// returns immediately without hashing, so this costs nothing on the paths that
-/// existed before the contract.
-///
-/// # Errors
-///
-/// Returns `KError::PermissionDenied` when the current task is restricted and
-/// holds no `fs.exec` entry covering the image's content identity.
-pub fn check_current_exec(file: &VfsFile) -> KResult<()> {
-    use ktask::current;
-
-    use crate::AsThread;
-
-    // Boot spawns init by exec'ing from a *kernel* task, which has no thread
-    // runtime and therefore no agent task. There is nothing to restrict there:
-    // a kernel task cannot be created by a user task, and the alternative --
-    // `as_thread()`, which panics -- would turn the contract into a boot crash.
-    let task_ref = current();
-    let Some(thread) = task_ref.try_as_thread() else {
-        return Ok(());
-    };
-    let process = thread.process().clone();
-    let task = process.agent_task();
-    if task.is_unrestricted() {
-        return Ok(());
-    }
-    let image = identity_of(file)?;
-    if task.is_withdrawn_in_chain() {
-        let target = u64::from_str_radix(&image[7..23.min(image.len())], 16).unwrap_or(0);
-        record(&task, "exec", target, false);
-        return Err(KError::PermissionDenied);
-    }
-    match task.check_exec(&image) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            let target = u64::from_str_radix(&image[7..23.min(image.len())], 16).unwrap_or(0);
-            record(&task, "exec", target, false);
-            Err(err)
-        }
-    }
+    current_task()
+        .map(|task| task.describe())
+        .ok_or(KError::Unsupported)
 }
 
 /// Capacity of the kernel's provenance ring.
@@ -233,7 +186,7 @@ static AUDIT: ksync::RwLock<AuditRing> = ksync::RwLock::new(AuditRing::new());
 static SHARED_MAPPED: SpinNoIrq<Vec<Weak<VfsFile>>> = SpinNoIrq::new(Vec::new());
 
 /// Notes that `file`, stamped with an authority, now backs a shared mapping.
-pub fn track_shared_mapping(file: &Arc<VfsFile>) {
+fn track_shared_mapping(file: &Arc<VfsFile>) {
     let mut index = SHARED_MAPPED.lock();
     index.retain(|weak| weak.strong_count() > 0);
     if !index.iter().any(|weak| weak.as_ptr() == Arc::as_ptr(file)) {
@@ -451,8 +404,8 @@ fn parse_peer(target: &str) -> Option<(IpAddr, u16)> {
 /// to an object would have to be checked by name, which is what this design
 /// exists to avoid.
 fn resolve_anchor(name: &str) -> Option<Anchor> {
-    let fs = crate::current_fs_context();
-    let cred = crate::current_cred();
+    let fs = kprocess::current_fs_context();
+    let cred = kprocess::current_cred();
     let (root, pwd) = {
         let fs = fs.lock();
         (fs.root().clone(), fs.pwd().clone())
@@ -781,10 +734,6 @@ impl AgentTaskIdentity {
         current_sb: &Arc<SuperBlock>,
         cred: &kcred::Cred,
     ) -> KResult<()> {
-        use ktask::current;
-
-        use crate::AsThread;
-
         let process = current().as_thread().process().clone();
         let caller_proxy = process.nsproxy()?;
         let proxy = self
@@ -860,8 +809,6 @@ impl AgentTaskIdentity {
     ///
     /// Refuses to end the boot task.
     pub fn end(&self) -> KResult<u64> {
-        use crate::AsThread;
-
         self.revoke()?;
         if let Some(transaction) = self.active_transaction()
             && transaction.state() == ktxn::TransactionState::Active
@@ -874,14 +821,14 @@ impl AgentTaskIdentity {
         // binds the child to the task, and it is the child that must die.
         // Descendant tasks are included -- their processes are still work this
         // task authorised.
-        for process in crate::lookup::published_processes() {
-            if !process.agent_task().is_within(self) {
+        for process in kprocess::system_view::published_processes() {
+            if !of(&process).is_within(self) {
                 continue;
             }
             targets += 1;
             let signal = ksignal::SignalInfo::new_kernel(ksignal::Signo::SIGKILL);
-            for task in crate::scheduler::process_tasks(process.as_ref()) {
-                let _ = crate::process_signals::send_to_thread(
+            for task in kprocess::scheduler::process_tasks(process.as_ref()) {
+                let _ = kprocess::process_signals::send_to_thread(
                     None,
                     task.as_thread().tid(),
                     Some(signal.clone()),
@@ -1049,9 +996,6 @@ impl AgentTaskIdentity {
         // `setns` into is a member of this set; anything else would widen it.
         // An explicit bundle wins; otherwise the child inherits the caller's.
         let namespaces = namespaces.or_else(|| {
-            use ktask::current;
-
-            use crate::AsThread;
             let task_ref = current();
             task_ref
                 .try_as_thread()
@@ -1093,12 +1037,12 @@ impl AgentTaskIdentity {
         })
     }
 
-    /// Enforces [`Self::permits_exec`].
+    /// Enforces [`Self::permits_exec`] on an image's content identity.
     ///
     /// # Errors
     ///
     /// Returns `KError::PermissionDenied` when the image is not covered.
-    pub fn check_exec(&self, image: &str) -> KResult<()> {
+    pub fn check_image(&self, image: &str) -> KResult<()> {
         if self.permits_exec(image) {
             Ok(())
         } else {
@@ -1323,8 +1267,8 @@ impl AgentTaskIdentity {
             .map(|count| count as u32);
         let mut processes = 0u32;
         let mut memory = 0u64;
-        for process in crate::lookup::published_processes() {
-            if !process.agent_task().is_within(self) {
+        for process in kprocess::system_view::published_processes() {
+            if !of(&process).is_within(self) {
                 continue;
             }
             // A zombie has no address space left; it is not using a slot.
@@ -1365,11 +1309,6 @@ impl AgentTaskIdentity {
             proxy: b.proxy.clone(),
             fs: b.fs.as_ref().map(|fs| fs.clone_for_process()),
         })
-    }
-
-    /// The cgroup backing this task's process limit, if the hierarchy was active.
-    pub fn cgroup(&self) -> Option<Arc<kcgroup::Cgroup>> {
-        self.cgroup.lock().clone()
     }
 
     /// The user this task runs on behalf of.
@@ -1581,22 +1520,213 @@ impl Authority for AgentTaskIdentity {
     fn note_denied_use(&self, object: u64) {
         record(self, "use", object, false);
     }
+
+    fn note_shared_mapping(&self, file: &Arc<VfsFile>) {
+        track_shared_mapping(file);
+    }
 }
 
-/// The calling process's task as a descriptor authority, or `None` when the
-/// caller is a kernel task or unrestricted (nothing to re-check on use).
-pub fn current_authority() -> Option<Arc<dyn Authority>> {
-    use ktask::current;
+/// The task a process outside any Agent Task runs under.
+///
+/// Such a process carries [`kprocess::UnrestrictedAuthority`], which this crate
+/// does not own. Every lookup on it yields this one shared object, so tasks
+/// derived from unrestricted processes all hang off the same root.
+fn system_task() -> Arc<AgentTaskIdentity> {
+    static SYSTEM: klazy::Once<Arc<AgentTaskIdentity>> = klazy::Once::new();
+    SYSTEM.call_once(AgentTaskIdentity::system).clone()
+}
 
-    use crate::AsThread;
+/// The task `authority` stands for: itself when it is one, otherwise the
+/// unrestricted system task.
+fn task_of(authority: Arc<dyn TaskAuthority>) -> Arc<AgentTaskIdentity> {
+    authority
+        .into_any()
+        .downcast()
+        .unwrap_or_else(|_| system_task())
+}
 
-    let task_ref = current();
-    let thread = task_ref.try_as_thread()?;
-    let task = thread.process().agent_task();
-    if task.is_unrestricted() {
-        return None;
+/// The task `process` runs under.
+pub fn of(process: &Process) -> Arc<AgentTaskIdentity> {
+    task_of(process.task_authority())
+}
+
+/// The calling process's task, or `None` for a kernel task.
+fn current_task() -> Option<Arc<AgentTaskIdentity>> {
+    kprocess::task_authority::current_authority().map(task_of)
+}
+
+/// Every enforcement point outside kvfs reaches the task through this impl.
+/// Each one asks [`AgentTaskIdentity::is_withdrawn_in_chain`] before any grant
+/// is consulted, and records every refusal in the provenance ring.
+impl TaskAuthority for AgentTaskIdentity {
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
     }
-    Some(task as Arc<dyn Authority>)
+
+    fn covers(&self, other: &dyn TaskAuthority) -> bool {
+        // An authority that is not a task is the unrestricted one.
+        match (other as &dyn Any).downcast_ref::<Self>() {
+            Some(other) => Self::covers(self, other),
+            None => self.is_unrestricted(),
+        }
+    }
+
+    /// Charges the fork against every limit on the ancestor chain. Running out
+    /// is `EAGAIN`, as for `RLIMIT_NPROC`: the caller had the authority, it ran
+    /// out of budget.
+    fn charge_fork(&self) -> KResult<()> {
+        self.charge_spawn()
+            .inspect_err(|_| record(self, "fork", 0, false))
+    }
+
+    fn cgroup(&self) -> Option<Arc<kcgroup::Cgroup>> {
+        self.cgroup.lock().clone()
+    }
+
+    fn child_namespaces(&self) -> Option<(Arc<kns::NsProxy>, Option<fs_context::FsStruct>)> {
+        self.take_namespace_binding()
+            .map(|binding| (binding.proxy, binding.fs))
+    }
+
+    /// An unrestricted task stamps nothing: there is nothing to re-check.
+    fn descriptor_authority(self: Arc<Self>) -> Option<Arc<dyn Authority>> {
+        (!self.is_unrestricted()).then_some(self as Arc<dyn Authority>)
+    }
+
+    /// Enforces `fs.exec` on the opened image, not on the path that named it.
+    ///
+    /// An unrestricted task returns before hashing, so this costs nothing on
+    /// the paths that existed before the contract.
+    fn check_exec(&self, image: &VfsFile) -> KResult<()> {
+        if self.is_unrestricted() {
+            return Ok(());
+        }
+        let image = identity_of(image)?;
+        let decision = if self.is_withdrawn_in_chain() {
+            Err(KError::PermissionDenied)
+        } else {
+            self.check_image(&image)
+        };
+        if decision.is_err() {
+            let target = u64::from_str_radix(&image[7..23.min(image.len())], 16).unwrap_or(0);
+            record(self, "exec", target, false);
+        }
+        decision
+    }
+
+    /// Enforces `net.connect`: the exact literal address, nothing coarser.
+    fn check_connect(&self, peer: (IpAddr, u16)) -> KResult<()> {
+        if !self.is_withdrawn_in_chain() && (self.is_unrestricted() || self.permits_connect(peer)) {
+            return Ok(());
+        }
+        record(self, "connect", pack_peer(peer), false);
+        Err(KError::PermissionDenied)
+    }
+
+    /// Enforces which kinds of socket a restricted task may create at all.
+    ///
+    /// A task's network authority is `net.connect` to literal addresses, so it
+    /// may only hold sockets whose every outbound path names such an address or
+    /// a filesystem object: TCP and UDP over IPv4, and Unix sockets. Raw IP,
+    /// packet, vsock and netlink sockets reach the network or the host without
+    /// passing an address the task was granted. `socketpair` is not judged: its
+    /// two ends are connected to each other and to nothing else.
+    fn check_socket(&self, family: u32, ty: u32) -> KResult<()> {
+        const AF_UNIX: u32 = 1;
+        const AF_INET: u32 = 2;
+        const SOCK_STREAM: u32 = 1;
+        const SOCK_DGRAM: u32 = 2;
+
+        let permitted = !self.is_withdrawn_in_chain()
+            && (self.is_unrestricted()
+                || family == AF_UNIX
+                || (family == AF_INET && (ty == SOCK_STREAM || ty == SOCK_DGRAM)));
+        if permitted {
+            return Ok(());
+        }
+        record(
+            self,
+            "socket",
+            (u64::from(family) << 8) | u64::from(ty),
+            false,
+        );
+        Err(KError::PermissionDenied)
+    }
+
+    /// Reaching a Unix socket by path needs `fs.write` on the socket file
+    /// itself, the same write Linux's DAC check asks for.
+    fn check_unix_path(&self, path: &VfsPath) -> KResult<()> {
+        self.judge_change("unix", path, |task| {
+            Ok(task.permits_object(Kind::FsWrite, &logical_path(task, path)?))
+        })
+    }
+
+    /// Abstract names live outside the filesystem, so no grant can name them.
+    /// A restricted task may reach one only if its own task or a task derived
+    /// from it bound it -- the scoping Landlock applies to the same sockets.
+    fn check_unix_abstract(&self, binder: Option<&dyn TaskAuthority>) -> KResult<()> {
+        if self.is_withdrawn_in_chain() {
+            record(self, "unix", 0, false);
+            return Err(KError::PermissionDenied);
+        }
+        if self.is_unrestricted() {
+            return Ok(());
+        }
+        let mut bound_by = binder.and_then(|binder| (binder as &dyn Any).downcast_ref::<Self>());
+        while let Some(task) = bound_by {
+            if core::ptr::eq(task, self) {
+                return Ok(());
+            }
+            bound_by = task.parent.as_deref();
+        }
+        record(self, "unix", 0, false);
+        Err(KError::PermissionDenied)
+    }
+
+    /// A restricted task may only join namespaces of the bundle it was created
+    /// in: joining anything else would change what the task *is*, not just what
+    /// it can see. `unshare` is not gated -- fresh namespaces only narrow.
+    fn check_setns(&self, target: &kns::NsFd) -> KResult<()> {
+        if !self.is_withdrawn_in_chain()
+            && (self.is_unrestricted()
+                || self
+                    .namespace_binding()
+                    .is_some_and(|bundle| bundle.contains(target)))
+        {
+            return Ok(());
+        }
+        record(self, "setns", 0, false);
+        Err(KError::PermissionDenied)
+    }
+
+    /// Enforces the memory limit against what the subtree has mapped **right
+    /// now**: a counter decremented on every unmap, failure and exit path
+    /// drifts, and a drifted limit is worse than none because it looks
+    /// enforced. Over a limit is `ENOMEM`, as for `RLIMIT_AS`.
+    ///
+    /// Revocation deliberately does **not** close this point. Memory is a
+    /// budget, not authority over an object: refusing a revoked task's next
+    /// allocation would turn revoke into a kill at whatever moment the allocator
+    /// next asks. File-backed mappings still need a descriptor, and
+    /// `Files::get_file` refuses withdrawn ones.
+    fn check_memory(&self, additional: u64) -> KResult<()> {
+        if self.is_unrestricted() {
+            return Ok(());
+        }
+        let (_, used) = self.usage();
+        let wanted = used.saturating_add(additional);
+        let mut current = Some(self);
+        while let Some(entry) = current {
+            if let Some(limit) = *entry.budget.lock()
+                && wanted > limit.memory_bytes
+            {
+                record(self, "map", additional, false);
+                return Err(KError::NoMemory);
+            }
+            current = entry.parent.as_deref();
+        }
+        Ok(())
+    }
 }
 
 /// Enforces [`AgentTaskIdentity::permits_open`] for every user open, and the
@@ -1609,17 +1739,11 @@ impl OpenAccessPolicy for AgentTaskOpenPolicy {
         path: &VfsPath,
         access: OpenAccess,
     ) -> KResult<Option<Arc<dyn Authority>>> {
-        use ktask::current;
-
-        use crate::AsThread;
-
-        let task_ref = current();
-        let Some(thread) = task_ref.try_as_thread() else {
-            // A kernel task has no agent identity; every user open that reaches
-            // here on its behalf was already authorised by the syscall layer.
+        // A kernel task has no agent identity; every user open that reaches
+        // here on its behalf was already authorised by the syscall layer.
+        let Some(task) = current_task() else {
             return Ok(None);
         };
-        let task = thread.process().agent_task();
         if task.is_withdrawn_in_chain() {
             record(
                 &task,
@@ -1709,38 +1833,37 @@ fn logical_path(task: &AgentTaskIdentity, path: &VfsPath) -> KResult<VfsPath> {
     Ok(logical.unwrap_or_else(|| path.clone()))
 }
 
-/// Judges one namespace or attribute change by the calling task.
-///
-/// A withdrawn task is refused everything, before its grants are consulted; an
-/// unrestricted one is not judged at all. Every refusal is audited as `event`
-/// against `object`'s inode, the directory for an entry change.
+/// Judges one namespace or attribute change by the calling task; a kernel
+/// task has no agent identity and is not judged.
 fn check_change(
     event: &'static str,
     object: &VfsPath,
     permits: impl FnOnce(&AgentTaskIdentity) -> KResult<bool>,
 ) -> KResult<()> {
-    use ktask::current;
+    current_task().map_or(Ok(()), |task| task.judge_change(event, object, permits))
+}
 
-    use crate::AsThread;
-
-    let task_ref = current();
-    let Some(thread) = task_ref.try_as_thread() else {
-        // A kernel task has no agent identity.
-        return Ok(());
-    };
-    let task = thread.process().agent_task();
-    let target = inode_number(object.dentry()).unwrap_or(0);
-    if task.is_withdrawn_in_chain() {
-        record(&task, event, target, false);
-        return Err(KError::PermissionDenied);
-    }
-    if task.is_unrestricted() {
-        return Ok(());
-    }
-    if permits(&task)? {
-        Ok(())
-    } else {
-        record(&task, event, target, false);
+impl AgentTaskIdentity {
+    /// Judges one change to `object` by this task.
+    ///
+    /// A withdrawn task is refused everything, before its grants are consulted;
+    /// an unrestricted one is not judged at all. Every refusal is audited as
+    /// `event` against `object`'s inode, the directory for an entry change.
+    fn judge_change(
+        &self,
+        event: &'static str,
+        object: &VfsPath,
+        permits: impl FnOnce(&Self) -> KResult<bool>,
+    ) -> KResult<()> {
+        let target = inode_number(object.dentry()).unwrap_or(0);
+        if self.is_withdrawn_in_chain() {
+            record(self, event, target, false);
+            return Err(KError::PermissionDenied);
+        }
+        if self.is_unrestricted() || permits(self)? {
+            return Ok(());
+        }
+        record(self, event, target, false);
         Err(KError::PermissionDenied)
     }
 }
@@ -1751,175 +1874,7 @@ fn install_agent_task_open_policy() {
     let _ = kvfs::register_open_access_policy(Some(Arc::new(AgentTaskOpenPolicy)));
 }
 
-unittest::path_mod_test!(agent_task_tests, "../ut-tests/agent_task.rs");
-
-/// Enforces `net.connect` for the calling task against a resolved peer.
-///
-/// # Errors
-///
-/// `KError::PermissionDenied` when the current task is restricted and holds no
-/// entry for this exact address.
-pub fn check_connect(peer: (IpAddr, u16)) -> KResult<()> {
-    use ktask::current;
-
-    use crate::AsThread;
-
-    let task_ref = current();
-    let Some(thread) = task_ref.try_as_thread() else {
-        return Ok(());
-    };
-    let task = thread.process().agent_task();
-    if task.is_withdrawn_in_chain() {
-        record(&task, "connect", pack_peer(peer), false);
-        return Err(KError::PermissionDenied);
-    }
-    if task.is_unrestricted() || task.permits_connect(peer) {
-        Ok(())
-    } else {
-        record(&task, "connect", pack_peer(peer), false);
-        Err(KError::PermissionDenied)
-    }
-}
-
-/// The calling process's task, or `None` for a kernel task.
-fn current_task() -> Option<Arc<AgentTaskIdentity>> {
-    use ktask::current;
-
-    use crate::AsThread;
-
-    let task_ref = current();
-    let thread = task_ref.try_as_thread()?;
-    Some(thread.process().agent_task())
-}
-
-/// Enforces which kinds of socket a restricted task may create at all.
-///
-/// A task's network authority is `net.connect` to literal addresses, so it may
-/// only hold sockets whose every outbound path names such an address or a
-/// filesystem object: TCP and UDP over IPv4, and Unix sockets. Raw IP, packet,
-/// vsock and netlink sockets reach the network or the host without passing an
-/// address the task was granted, so a restricted task cannot create them.
-/// `socketpair` is not judged: its two ends are connected to each other and to
-/// nothing else.
-///
-/// # Errors
-///
-/// `KError::PermissionDenied` for a withdrawn task, and for a restricted task
-/// asking for any other family or type.
-pub fn check_socket(family: u32, ty: u32) -> KResult<()> {
-    const AF_UNIX: u32 = 1;
-    const AF_INET: u32 = 2;
-    const SOCK_STREAM: u32 = 1;
-    const SOCK_DGRAM: u32 = 2;
-
-    let Some(task) = current_task() else {
-        return Ok(());
-    };
-    let object = (u64::from(family) << 8) | u64::from(ty);
-    if task.is_withdrawn_in_chain() {
-        record(&task, "socket", object, false);
-        return Err(KError::PermissionDenied);
-    }
-    let permitted = task.is_unrestricted()
-        || family == AF_UNIX
-        || (family == AF_INET && (ty == SOCK_STREAM || ty == SOCK_DGRAM));
-    if permitted {
-        Ok(())
-    } else {
-        record(&task, "socket", object, false);
-        Err(KError::PermissionDenied)
-    }
-}
-
-/// Enforces reaching a Unix socket by path: connecting or sending to it.
-///
-/// Linux asks for write permission on the socket inode for the same act, so the
-/// task needs `fs.write` covering the socket file itself, judged by object like
-/// every other filesystem grant.
-///
-/// # Errors
-///
-/// `KError::PermissionDenied` for a withdrawn task, or a restricted task with no
-/// `fs.write` covering `path`.
-pub fn check_unix_path(path: &VfsPath) -> KResult<()> {
-    check_change("unix", path, |task| {
-        Ok(task.permits_object(Kind::FsWrite, &logical_path(task, path)?))
-    })
-}
-
-/// Which task bound an abstract Unix socket, recorded at bind time.
-///
-/// Abstract names live outside the filesystem, so no grant can name them. A
-/// restricted task may reach one only if a process of its own task or of a task
-/// derived from it bound it -- the scoping Landlock applies to the same sockets.
-#[derive(Clone)]
-pub struct UnixScope(Option<Arc<AgentTaskIdentity>>);
-
-/// The scope of the calling process, captured when it binds an abstract name.
-/// Unrestricted binders (and kernel callers) record no scope.
-pub fn current_unix_scope() -> UnixScope {
-    UnixScope(current_task().filter(|task| !task.is_unrestricted()))
-}
-
-/// Enforces reaching an abstract Unix socket bound by `binder`.
-///
-/// # Errors
-///
-/// `KError::PermissionDenied` for a withdrawn task, or a restricted task when
-/// the socket was bound outside its own subtree of tasks.
-pub fn check_unix_abstract(binder: &UnixScope) -> KResult<()> {
-    let Some(task) = current_task() else {
-        return Ok(());
-    };
-    if task.is_withdrawn_in_chain() {
-        record(&task, "unix", 0, false);
-        return Err(KError::PermissionDenied);
-    }
-    if task.is_unrestricted() {
-        return Ok(());
-    }
-    let mut current = binder.0.as_deref();
-    while let Some(bound_by) = current {
-        if core::ptr::eq(bound_by, Arc::as_ptr(&task)) {
-            return Ok(());
-        }
-        current = bound_by.parent.as_deref();
-    }
-    record(&task, "unix", 0, false);
-    Err(KError::PermissionDenied)
-}
-
-/// Enforces namespace containment for `setns`.
-///
-/// A restricted task may only join namespaces that are members of the bundle it
-/// was created in. Joining anything else would change what the task *is*, not
-/// just what it can see -- and `ns` is the escape hatch that turns every other
-/// check into a suggestion, because the process would come back seeing a
-/// different `/`, a different network, a different set of processes.
-///
-/// `unshare` is deliberately not gated: it creates fresh namespaces, which can
-/// only narrow.
-///
-/// # Errors
-///
-/// `KError::PermissionDenied` when the target is outside the recorded bundle.
-pub fn check_setns(process: &crate::Process, target: &kns::NsFd) -> KResult<()> {
-    let task = process.agent_task();
-    if task.is_withdrawn_in_chain() {
-        record(&task, "setns", 0, false);
-        return Err(KError::PermissionDenied);
-    }
-    if task.is_unrestricted() {
-        return Ok(());
-    }
-    match task.namespace_binding() {
-        Some(bundle) if bundle.contains(target) => Ok(()),
-        _ => {
-            record(&task, "setns", 0, false);
-            Err(KError::PermissionDenied)
-        }
-    }
-}
+unittest::path_mod_test!(task_tests, "../ut-tests/task.rs");
 
 /// Packs a peer address into the ring's single `u64` target slot.
 ///
@@ -1935,45 +1890,6 @@ fn pack_peer((ip, port): (IpAddr, u16)) -> u64 {
     }
 }
 
-/// Enforces the task's memory limit before a mapping is created.
-///
-/// Checked against what the subtree has mapped **right now**, for the same
-/// reason the process limit is: a counter that has to be decremented on every
-/// unmapping, failure and exit path drifts, and a drifted limit is worse than no
-/// limit because it looks enforced.
-///
-/// # Errors
-///
-/// `KError::NoMemory` when the mapping would exceed a limit on the task's
-/// ancestor chain -- the same answer Linux gives `RLIMIT_AS`.
-///
-/// Revocation deliberately does **not** close this point. Memory is a budget,
-/// not authority over an object: refusing a revoked task's next allocation
-/// would turn revoke into a kill at whatever moment the allocator next asks,
-/// which is the outcome revoke exists to avoid (and the same reason private
-/// file mappings are left alone). File-backed mappings still need a descriptor,
-/// and `Files::get_file` refuses withdrawn ones; the budget keeps bounding the
-/// rest.
-pub fn check_memory(process: &crate::Process, additional: u64) -> KResult<()> {
-    let task = process.agent_task();
-    if task.is_unrestricted() {
-        return Ok(());
-    }
-    let (_, used) = task.usage();
-    let wanted = used.saturating_add(additional);
-    let mut current = Some(task.as_ref());
-    while let Some(entry) = current {
-        if let Some(limit) = *entry.budget.lock()
-            && wanted > limit.memory_bytes
-        {
-            record(&task, "map", additional, false);
-            return Err(KError::NoMemory);
-        }
-        current = entry.parent.as_deref();
-    }
-    Ok(())
-}
-
 /// Creates the cgroup that will enforce `limit` for the child task.
 ///
 /// Best effort by design: a guest without an active pids controller still gets a
@@ -1981,10 +1897,6 @@ pub fn check_memory(process: &crate::Process, additional: u64) -> KResult<()> {
 /// hierarchy is missing would make the mechanism depend on a mount that belongs
 /// to the container layer, not to the task model.
 fn bind_cgroup(child_id: u64, limit: u32) -> Option<Arc<kcgroup::Cgroup>> {
-    use ktask::current;
-
-    use crate::AsThread;
-
     if limit == 0 {
         return None;
     }

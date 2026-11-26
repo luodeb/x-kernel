@@ -193,7 +193,7 @@ fn sys_setns_nsfd(process: &kprocess::Process, nsfd: Arc<NsFd>, nstype: u64) -> 
     };
     // Checked before the proxy is rebuilt: the decision must be about the
     // namespace the caller asked for, and nothing may be installed first.
-    kprocess::agent_task::check_setns(process, &nsfd)?;
+    process.task_authority().check_setns(&nsfd)?;
     let new_proxy = process
         .nsproxy()?
         .with_namespace(&nsfd)
@@ -260,7 +260,7 @@ fn sys_setns_pidfd(process: &kprocess::Process, pidfd: Arc<PidFd>, nstype: u64) 
     }
 
     for nsfd in &swaps {
-        kprocess::agent_task::check_setns(process, nsfd)?;
+        process.task_authority().check_setns(nsfd)?;
     }
     let mut proxy = process.nsproxy()?;
     for nsfd in &swaps {

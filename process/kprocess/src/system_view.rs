@@ -16,6 +16,11 @@ pub fn cleanup_task_directory() {
     lookup::cleanup_directory();
 }
 
+/// Returns every published process.
+pub fn published_processes() -> alloc::vec::Vec<alloc::sync::Arc<crate::Process>> {
+    lookup::published_processes()
+}
+
 /// Returns the tasks currently visible in the global directory.
 pub fn task_snapshot() -> alloc::vec::Vec<KtaskRef> {
     lookup::task_snapshot()

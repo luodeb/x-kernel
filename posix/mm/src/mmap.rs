@@ -512,7 +512,7 @@ pub fn sys_mmap(
 
     // Enforced before anything is mapped: the decision and the mapping refer to
     // the same length, so a caller cannot pass a small one and map a large one.
-    kprocess::agent_task::check_memory(&process, length as u64)?;
+    process.task_authority().check_memory(length as u64)?;
 
     let aspace_ref = process.address_space()?;
     aspace_ref.with_mapping_owner(|mut mapping| {
@@ -573,9 +573,8 @@ pub fn sys_mmap(
                 .map_runtime_vma(vma, request.flags.is_populate(), runtime)?;
             if request.map_type.is_shared()
                 && let Some(file) = file.as_ref()
-                && file.has_authority()
             {
-                kprocess::agent_task::track_shared_mapping(file);
+                file.note_shared_mapping();
             }
         } else {
             let runtime = match request.map_type {

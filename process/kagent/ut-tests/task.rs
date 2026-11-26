@@ -5,7 +5,6 @@
 use unittest::def_test;
 
 use super::*;
-use crate::agent_task::{self, AgentTaskIdentity, Kind};
 
 /// A restricted fixture with enough descendants for the algebra tests.
 ///
@@ -34,7 +33,7 @@ fn negative_dentries_have_no_inode_number_for_authorization() {
 
 #[def_test]
 fn spec_parsing_ignores_comments_and_blank_lines() {
-    let caps = agent_task::parse_spec(
+    let caps = parse_spec(
         "\n# a comment\nfs.read  /work/src\n\nspawn 4\n",
     )
     .expect("parse");
@@ -45,7 +44,7 @@ fn spec_parsing_ignores_comments_and_blank_lines() {
 
 #[def_test]
 fn spec_parsing_rejects_an_unknown_kind() {
-    assert!(agent_task::parse_spec("fs.chmod /work").is_err());
+    assert!(parse_spec("fs.chmod /work").is_err());
 }
 
 #[def_test]
@@ -139,50 +138,6 @@ fn spawning_is_bounded_by_the_parent() {
     unittest::assert_eq!(ok.granted, 1);
 }
 
-/// A child born through the fork path already holds the derived identity.
-///
-/// This is the kernel-side property `agent_fork` exists for: the binding
-/// happens inside `fork_process_runtime`, between process creation and
-/// publication, so no runnable instant exists in which the child holds the
-/// parent's full authority.
-#[def_test(serial)]
-fn a_forked_child_can_be_born_with_a_derived_task() {
-    use crate::AsThread;
-
-    let (parent, parent_task) = crate::tests::build_prepared_test_user_task();
-    let derived = parent
-        .agent_task()
-        .derive("fs.read /work/a")
-        .expect("derive")
-        .task;
-
-    let prepared = parent_task
-        .as_thread()
-        .prepare_process_fork_with(
-            crate::ProcessForkConfig {
-                parent: crate::ForkParent::Caller,
-                address_space: crate::ForkAddressSpace::Private,
-                fs: crate::ForkFs::Private,
-                signal_actions: crate::ForkSignalActions::Private,
-                fd_table: crate::ForkFdTable::Private,
-                namespace_flags: kns::NamespaceFlags::empty(),
-                exit_signal: Some(ksignal::Signo::SIGCHLD),
-            },
-            Some(derived.clone()),
-        )
-        .expect("fork with a bound task");
-
-    let child = prepared.process();
-    let born_with = child.agent_task();
-    unittest::assert_eq!(born_with.id(), derived.id());
-    unittest::assert_eq!(born_with.depth(), 1);
-    assert!(
-        !born_with.is_unrestricted(),
-        "the child must not be unrestricted"
-    );
-    assert!(parent.agent_task().covers(&born_with));
-}
-
 /// Limits are set at derivation and clamped by the parent.
 ///
 /// They are quantities, not authorities: nothing is "carved out" and nothing is
@@ -256,7 +211,7 @@ fn a_revoked_task_denies_every_operation() {
     assert!(task.is_revoked());
     assert_eq!(task.charge_spawn().unwrap_err(), kerrno::KError::PermissionDenied);
     assert_eq!(
-        task.check_exec("sha256:00").unwrap_err(),
+        task.check_image("sha256:00").unwrap_err(),
         kerrno::KError::PermissionDenied
     );
     assert!(task.derive("fs.read /work").is_err());
@@ -323,7 +278,7 @@ fn the_boot_task_cannot_be_revoked() {
 /// ```
 fn scratch_tree(tag: &str) -> (String, kvfs::Path) {
     let cred = kcred::initial_cred();
-    let root = crate::current_fs_context().lock().root().clone();
+    let root = kprocess::current_fs_context().lock().root().clone();
     let dir = |parent: &kvfs::Path, name: &str| {
         parent.child(name).or_else(|_| {
             parent.mkdir(name, kvfs::NodePermission::from_bits_truncate(0o755), &cred)

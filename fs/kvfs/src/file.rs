@@ -885,9 +885,12 @@ impl VfsFile {
         self.authority.call_once(|| authority);
     }
 
-    /// Whether this file was obtained under a restricted grant.
-    pub fn has_authority(&self) -> bool {
-        self.authority.get().is_some()
+    /// Tells the granting authority, if any, that this file now backs a
+    /// shared mapping.
+    pub fn note_shared_mapping(self: &Arc<Self>) {
+        if let Some(authority) = self.authority.get() {
+            authority.note_shared_mapping(self);
+        }
     }
 
     /// Whether the granting authority is withdrawn, without recording a use.

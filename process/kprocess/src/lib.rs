@@ -62,7 +62,6 @@ unittest::path_mod_test!(
 );
 
 /// Capability-target validation helpers.
-pub mod agent_task;
 pub mod capability;
 mod cgroup;
 mod credentials;
@@ -93,6 +92,8 @@ mod session;
 mod stat;
 /// System-wide observable process/task views.
 pub mod system_view;
+/// The authority a process runs under, and the hooks that consult it.
+pub mod task_authority;
 mod thread;
 mod timer_delivery;
 /// Wait/reap helpers for process identity removal.
@@ -101,7 +102,6 @@ pub mod wait_reap;
 #[macro_use]
 extern crate klogger;
 
-pub use agent_task::{AgentTaskFd, AgentTaskIdentity};
 pub use cgroup::{cgroup_member_process_ids, current_cgroup, migrate_cgroup_process};
 pub use credentials::{current_cred, current_real_cred};
 pub use kidentity::PidHandle as PidIdentity;
@@ -120,6 +120,7 @@ pub(crate) use process_runtime::{ProcessRuntime, fork_process_runtime};
 pub use publication::PublishedUserTask;
 pub use session::{ControllingTerminal, Session, SetTerminalResult};
 pub use stat::TaskStat;
+pub use task_authority::{TaskAuthority, UnrestrictedAuthority};
 #[cfg(feature = "tee")]
 pub use tee_task_iface::{TeeSessionCtxTrait, TeeTaCtx};
 pub use thread::{

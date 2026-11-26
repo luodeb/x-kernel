@@ -70,6 +70,11 @@ pub trait Authority: Send + Sync {
     /// this authority is withdrawn. Refusals are exactly the events a
     /// compromised runtime would stop logging, so the kernel keeps them.
     fn note_denied_use(&self, _object: u64) {}
+
+    /// Notes that `file`, stamped with this authority, now backs a shared
+    /// mapping: memory access does not pass through the descriptor, so a
+    /// withdrawal has to reach the mapping's page tables instead.
+    fn note_shared_mapping(&self, _file: &Arc<crate::VfsFile>) {}
 }
 
 /// Decides whether the current task may open a resolved object.

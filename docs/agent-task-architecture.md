@@ -392,7 +392,7 @@ let Some(sysno) = Sysno::new(raw) else { /* 既有 ENOSYS 分支 */ };
 这样未知号的行为完全不变（仍是 seccomp 之前返回 `ENOSYS`），而私有号对 seccomp
 可见 —— 爆炸半径最小。
 
-**状态**：该分发路径已落地（`core/ksyscall/src/private_syscall.rs`）。244–259 内的
+**状态**：该分发路径已落地：`core/ksyscall/src/private_syscall.rs` 在 seccomp 之后把整个私有号段转给 `process/kagent/src/syscall.rs`。244–259 内的
 syscall 目前统一返回 `ENOSYS`，`core/ksyscall/ut-tests/dispatch/tests.rs` 覆盖
 范围边界与 seccomp 可见性两条性质。
 
@@ -406,8 +406,10 @@ syscall 目前统一返回 `ENOSYS`，`core/ksyscall/ut-tests/dispatch/tests.rs`
 ### 7.1.1 已落地的内核对象（M0）
 
 `agent_task_create` / `agent_task_enter` / `agent_task_status` 三个调用已经实现，
-分布在 `process/kprocess/src/agent_task.rs`（对象与代数）与
-`core/ksyscall/src/private_syscall.rs`（编号与分发）。
+集中在独立的 `process/kagent` crate：`src/task.rs`（对象与代数）与
+`src/syscall.rs`（`agent_ctl` 的编号与命令）。主线 crate 只留钩子：`kprocess`
+定义 `TaskAuthority` trait，`kvfs` 定义 `OpenAccessPolicy` 与 `Authority`，
+`ksyscall` 在 seccomp 之后转发私有号段。
 
 对象形态是本文的关键主张的**类型化版本**：
 
@@ -415,9 +417,12 @@ syscall 目前统一返回 `ENOSYS`，`core/ksyscall/ut-tests/dispatch/tests.rs`
 pub struct Process {
     // ...
     /// **Never `None`.**
-    agent_task: SpinNoIrq<Arc<AgentTaskIdentity>>,
+    task_authority: SpinNoIrq<Arc<dyn TaskAuthority>>,
 }
 ```
+
+`TaskAuthority` 定义在 `kprocess`，`AgentTaskIdentity` 在 `kagent` 里实现它；
+不在任何任务里的进程持有 `UnrestrictedAuthority`。
 
 字段非可选，因此"进程没有任务身份"不是一个运行时状态，而是一个编译错误；
 `prepare_with_task_number()` 是唯一的构造点，子进程在那里继承父任务，
@@ -443,7 +448,7 @@ spawn 2 + 请求 spawn 5                    -> 丢弃（子不能超过父）
 绑定发生在 `fork_process_runtime` 里，在子进程 `Process` 构造之后、发布之前。
 
 ```text
-fork_with_tree_parent() -> bind_agent_task() -> AttachedForkProcess::new()
+fork_with_tree_parent() -> bind_task_authority() -> AttachedForkProcess::new()
                                                             |
                                                     此刻之前没有任何东西能运行
 ```
@@ -451,7 +456,7 @@ fork_with_tree_parent() -> bind_agent_task() -> AttachedForkProcess::new()
 覆盖检查放在 fork **之前**，因为子进程挂上进程树之后，已经没有"可对照的身份"
 了——再检查就只能失败，而失败会泄漏一个半成品子进程。所以 `agent_fork` 在只有
 调用者身份在作用域内时证明 `caller.covers(task)`，fork 路径随后直接绑定
-（`Process::bind_agent_task`），不重复检查。
+（`Process::bind_task_authority`），不重复检查。
 
 Guest 实测（`agent-task-demo --kernel-fork`，全程没有任何一处调用 `enter`）：
 
@@ -505,11 +510,11 @@ kernel task object: all expectations hold
 
 最后一个 `-13`（`EACCES`）是整段输出里最重要的一行：进程拿着 A 的 fd，
 在把自己降到 B 之后，**无法用那个 fd 把权限要回来**。这不是策略，是
-`install_agent_task` 的第一行检查；也不是"通常不会发生"，而是唯一写入口
+`install_task_authority` 的第一行检查；也不是"通常不会发生"，而是唯一写入口
 的结构性后果。
 
 **第一个执行点已落地（`fs.exec`）**：`ExecRequest::prepare` 在
-`open_exec_file` 之后、`BinPrm` 构造之前调用 `check_current_exec(&executable)`
+`open_exec_file` 之后、`BinPrm` 构造之前调用 `kprocess::task_authority::check_exec(&executable)`
 （`process/kexec/src/loader.rs:242`）。三个细节是刻意的：
 
 1. **在被打开的对象上算，不在名字上算。** `identity_of()` 用
@@ -545,7 +550,7 @@ exec enforcement: all expectations hold
 
 入口只有一个：`VfsFileBuilder::vfs_open`（`fs/kvfs/src/file.rs:680`），在解析出
 `Path` 之后、绑定 fd 之前。kvfs 不知道 agent task 是什么，所以钩子照 `DeviceAccessPolicy`
-的做法反过来：kvfs 暴露 `OpenAccessPolicy`，`kprocess` 在启动时注册
+的做法反过来：kvfs 暴露 `OpenAccessPolicy`，`kagent` 在启动时注册
 （`#[macros::register_init]`）。没注册策略时一切照旧。
 
 关键是**授权的绑定**。任务派生时，每条 `fs.read` / `fs.write` 被解析一次
@@ -785,7 +790,7 @@ namespace derivation: all expectations hold
 
 ### 7.1.6 provenance：内核侧的那个环
 
-拒绝、派生与撤销被追加进内核里一个定长环（`agent_task::record`），通过
+拒绝、派生与撤销被追加进内核里一个定长环（`kagent::task::record`），通过
 `agent_task_audit` 读出。留的正是"被攻破的 runtime 会停止记录"的那些事件。
 
 每条记录带**用户、agent（标签哈希）、任务、操作、目标**：
@@ -1078,7 +1083,7 @@ cred)` —— 这正是 DAC 检查，也正是本文要在这里加内容身份�
 
 | 子系统 | 关系 | 说明 |
 |--------|------|------|
-| `process/kprocess` | **扩展** | `Process` 增加非 `Option` 的 `Arc<AgentTaskIdentity>`；这是唯一必须改的核心结构 |
+| `process/kprocess` | **扩展** | `Process` 增加非 `Option` 的 `Arc<dyn TaskAuthority>`（trait 在 kprocess，实现在 `process/kagent`）；这是唯一必须改的核心结构 |
 | `process/kns` | 复用 | `TaskEnv` 持有 `Arc<NsProxy>`，不新增 namespace 类型 |
 | `process/kcgroup` | 复用 | 资源域成员关系仍由 `kcgroup` 拥有 |
 | `process/kcred` | **协作** | 能力正交（P7）；exec 判定与 `apply_exec` 合并 |
@@ -1096,6 +1101,10 @@ cred)` —— 这正是 DAC 检查，也正是本文要在这里加内容身份�
 新 crate（形如 `process/kcred` 定义 `Cred`、由 `Thread` 仅以 `Arc<Cred>` 持有），
 `kvfs`/`knet` 只依赖它的抽象接口而非实现。这是 P5 在依赖图上的要求，也符合
 `AGENTS.md` 对 ownership 边界的规定。
+
+**已落地**：`process/kagent`。`kprocess` 只定义 `TaskAuthority` trait 和默认的
+`UnrestrictedAuthority`，fork、exec、connect、socket、setns、mmap 的钩子都经由
+进程持有的这个对象调用；`kvfs` 的 `OpenAccessPolicy` 由 `kagent` 在启动时注册。
 
 ---
 
@@ -1147,7 +1156,7 @@ cred)` —— 这正是 DAC 检查，也正是本文要在这里加内容身份�
 | 新字段忘记继承，子进程静默变成 `UNASSIGNED` | `rlimits` 就是如此：`ProcessResources::new`（`process/kprocess/src/process_runtime/mod.rs:301`）不复制父表 | P8：非 `Option` + 构造函数参数 |
 | `CLONE_PARENT` 继承到祖父的身份 | `CloneFlags::PARENT` → `ForkParent::CallerParent`（`core/ksyscall/src/task/clone.rs:318`），再由 `fork_with_tree_parent` 取 `parent_relation`（`process/kprocess/src/process/tree.rs:235`） | INV-10：从创建者取源 |
 | legacy `clone` 静默丢弃新 flag | `from_bits_truncate`（`core/ksyscall/src/task/clone.rs:521`） | §7.1：改用私有 syscall，无 flag 可丢 |
-| 用 type-erased `Any` 槽存身份 | `tee_runtime_private`（`process/kprocess/src/process_runtime/mod.rs:133`）在 fork 置 `None`、exec 与 exit 清除 | 不用该槽 |
+| 用 type-erased `Any` 槽存身份 | `tee_runtime_private`（`process/kprocess/src/process_runtime/mod.rs:133`）在 fork 置 `None`、exec 与 exit 清除 | 不用该槽。`TaskAuthority` 是 `Process` 上独立的非 `Option` 字段，fork 原样继承、不在 exec 重置表里；`Any` 只用于 `kagent` 取回具体类型 |
 | exec 时被重置表清掉 | `reset_user_state_after_exec`（`process/kprocess/src/thread/core.rs:459`）、`apply_exec_update`（`process/kprocess/src/process/runtime_access.rs:886`） | 不加进这两张表，并加回归测试 |
 | 按「条目相等」而不是「覆盖关系」求交 | `codex-cli 0.155.0` 在 2026-11-12 对「把 `./src` 汇总到 `./report.md` 并上传」这一意图申请了 `fs.write ./report.md`，而父授权是 `/work`；条目相等会把这次合法收窄整条丢掉（原型 `derive_child` 原实现即如此） | §7.2：`granted = { r ∈ requested | ∃ p ∈ parent, p ⊒ r }`，授予的是**更窄的** `r`，因此仍是 `⊆`；回归见 `uapps/agent-task-demo/src/cap.rs` 的 `a_real_agent_request_is_narrowed_not_rejected` |
 | 用可替换槽存身份 | `NsProxy` 的 `RwLock` + 公开 `apply_setns`（`process/kprocess/src/process/runtime_access.rs:443`） | 无 setter，`Arc` 定值 |

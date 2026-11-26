@@ -188,7 +188,7 @@ struct AbstractBindEntry {
     owners: usize,
     /// The agent task that bound the name; a restricted task may only reach
     /// names bound inside its own subtree of tasks.
-    scope: kprocess::agent_task::UnixScope,
+    scope: Option<Arc<dyn kprocess::TaskAuthority>>,
 }
 
 /// Owns a binding reservation until bind fails or the bound transport is dropped.
@@ -205,7 +205,7 @@ impl AbstractBinding {
             .or_insert_with(|| AbstractBindEntry {
                 bind: Arc::new(BindEntry::default()),
                 owners: 0,
-                scope: kprocess::agent_task::current_unix_scope(),
+                scope: kprocess::task_authority::current_authority(),
             });
         entry.owners += 1;
         Self {
@@ -278,7 +278,7 @@ pub(crate) fn lookup_bind_entry<R>(
                 .get(name)
                 .map(|entry| (entry.bind.clone(), entry.scope.clone()))
                 .ok_or(KError::ConnectionRefused)?;
-            kprocess::agent_task::check_unix_abstract(&scope)?;
+            kprocess::task_authority::check_unix_abstract(scope.as_deref())?;
             f(entry.as_ref())
         }
         UnixAddr::Path(path) => {
@@ -298,7 +298,7 @@ pub(crate) fn lookup_bind_entry<R>(
             }
             // The same write a Linux DAC check asks for, judged against the
             // calling agent task's `fs.write` grants on the socket file.
-            kprocess::agent_task::check_unix_path(&loc)?;
+            kprocess::task_authority::check_unix_path(&loc)?;
             let key = path_inode_key(&loc);
             let entry = {
                 let mut bindings = PATH_BINDINGS.lock();

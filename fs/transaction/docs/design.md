@@ -3,7 +3,7 @@
 ## 定位
 
 `ktxn` 拥有 Agent Transaction 的生命周期，不拥有文件系统布局、Agent 能力或用户确认业务。
-`kprocess::AgentTaskIdentity` 可以持有一个 `Arc<ktxn::Transaction>`；派生任务默认共享父事务。
+`kagent::AgentTaskIdentity` 可以持有一个 `Arc<ktxn::Transaction>`；派生任务默认共享父事务。
 具体文件系统通过 `TxnCommitBackend` 提供 seal、commit、abort 和 rollback。
 
 ## 范围
@@ -11,7 +11,7 @@
 - `src/lib.rs`：预览、后端接口、事务对象和原子状态机；
 - `ut-tests/mod.rs`：后端故障注入和生命周期回归测试。
 
-`fs/overlay` 提供 eager memfs 后端，`kprocess` 负责任务挂载，`AgentTxnFd` 和私有 syscall 253–255 提供控制面。没有后端时不能创建有实际文件效果的事务。
+`fs/overlay` 提供 eager memfs 后端，`kagent` 负责任务挂载，`AgentTxnFd` 和私有 syscall 253–255 提供控制面。没有后端时不能创建有实际文件效果的事务。
 
 ## 调用约束 / 执行上下文
 
