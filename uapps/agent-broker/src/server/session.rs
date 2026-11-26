@@ -14,13 +14,17 @@ use serde_json::{Value, json};
 use crate::{
     kernel,
     protocol::{
-        CommitParams, CreateSessionParams, JSONRPC_VERSION, PROTOCOL_VERSION, Request, RpcError,
-        SessionParams, ToolCallParams, ToolResult, decode, token_matches,
+        CallParams, CommitParams, CreateSessionParams, GrantParams, JSONRPC_VERSION,
+        PROTOCOL_VERSION, Request, RpcError, SessionParams, ToolCallParams, ToolResult, decode,
+        token_matches,
     },
     worker::{self, Worker},
 };
 
 const MAX_SESSIONS: usize = 16;
+/// Grants waiting for their tool call. An approver grants just before the
+/// call; anything older than this many entries is a grant nobody used.
+const MAX_PENDING_GRANTS: usize = 64;
 const ALLOWED_TOOLS: &[&str] = &["read", "ls", "grep", "find", "write", "edit", "bash"];
 
 pub struct Broker {
@@ -83,6 +87,18 @@ impl Broker {
                 let params: SessionParams = decode(request.params)?;
                 self.session_mut(&params.session_id)?.audit()
             }
+            "session.grant" => {
+                let params: GrantParams = decode(request.params)?;
+                let spec = params.grant.render()?;
+                self.session_mut(&params.session_id)?
+                    .grant(params.tool_call_id, spec)?;
+                Ok(json!({"ok": true}))
+            }
+            "call.revoke" => {
+                let params: CallParams = decode(request.params)?;
+                self.session_mut(&params.session_id)?
+                    .revoke_call(&params.tool_call_id)
+            }
             "session.abort" => {
                 let params: SessionParams = decode(request.params)?;
                 self.session_mut(&params.session_id)?.abort()?;
@@ -132,7 +148,14 @@ impl Broker {
         self.next_session_id = self.next_session_id.checked_add(1).ok_or_else(|| {
             RpcError::from_errno(libc::EAGAIN, "session identifier space exhausted")
         })?;
-        let session = Session::create(session_id.clone(), workspace, tools, &self.exec_images)?;
+        let exec_spec = kernel::exec_spec(&self.exec_images)?;
+        let session = Session::create(
+            session_id.clone(),
+            workspace,
+            tools,
+            &self.exec_images,
+            exec_spec,
+        )?;
         let result = json!({
             "session_id": session_id,
             "task_id": session.task_id,
@@ -173,6 +196,10 @@ struct Session {
     worker: Worker,
     task_id: u64,
     transaction_id: u64,
+    /// Approver grants keyed by the tool call they were issued for.
+    pending_grants: HashMap<String, String>,
+    /// Tool call id → the task the call ran in, for calls run under a grant.
+    call_tasks: HashMap<String, u64>,
     is_ended: bool,
 }
 
@@ -182,6 +209,7 @@ impl Session {
         workspace: PathBuf,
         tools: Vec<String>,
         exec_images: &[PathBuf],
+        exec_spec: String,
     ) -> Result<Self, RpcError> {
         let task = kernel::create_task(&workspace, exec_images)?;
         let transaction = match kernel::create_transaction(&task, &workspace) {
@@ -223,7 +251,7 @@ impl Session {
             drop(parent_stream);
             drop(transaction);
             drop(task);
-            worker::run(child_stream, &workspace, tools, &session_id);
+            worker::run(child_stream, &workspace, tools, &exec_spec, &session_id);
         }
         drop(child_stream);
         let worker = match Worker::new(parent_stream, pid) {
@@ -240,8 +268,45 @@ impl Session {
             worker,
             task_id,
             transaction_id,
+            pending_grants: HashMap::new(),
+            call_tasks: HashMap::new(),
             is_ended: false,
         })
+    }
+
+    /// Records what the approver lets one upcoming call do.
+    fn grant(&mut self, tool_call_id: String, spec: String) -> Result<(), RpcError> {
+        if tool_call_id.is_empty() {
+            return Err(RpcError::invalid_params("tool_call_id is required"));
+        }
+        if self.call_tasks.contains_key(&tool_call_id) {
+            return Err(RpcError::invalid_params(format!(
+                "call {tool_call_id} already ran"
+            )));
+        }
+        if self.pending_grants.len() >= MAX_PENDING_GRANTS
+            && !self.pending_grants.contains_key(&tool_call_id)
+        {
+            return Err(RpcError::from_errno(
+                libc::EAGAIN,
+                "too many pending grants",
+            ));
+        }
+        self.pending_grants.insert(tool_call_id, spec);
+        Ok(())
+    }
+
+    fn revoke_call(&mut self, tool_call_id: &str) -> Result<Value, RpcError> {
+        let Some(task_id) = self.call_tasks.get(tool_call_id).copied() else {
+            return Err(RpcError::not_found(format!(
+                "call {tool_call_id} did not run under a grant"
+            )));
+        };
+        let result = self.worker.revoke_call(tool_call_id)?;
+        if result.is_error {
+            return Err(RpcError::new(-32603, result.text));
+        }
+        Ok(json!({"ok": true, "call_task_id": task_id}))
     }
 
     fn call_tool(&mut self, params: ToolCallParams) -> Result<Value, RpcError> {
@@ -251,7 +316,13 @@ impl Session {
             arguments,
             ..
         } = params;
-        let result: ToolResult = self.worker.call(&tool_call_id, &name, &arguments)?;
+        let grant = self.pending_grants.remove(&tool_call_id);
+        let result: ToolResult =
+            self.worker
+                .call(&tool_call_id, &name, &arguments, grant.as_deref())?;
+        if let Some(call_task_id) = result.details.get("call_task_id").and_then(Value::as_u64) {
+            self.call_tasks.insert(tool_call_id, call_task_id);
+        }
         if result.is_error
             && let Ok(audit) = kernel::audit()
         {
@@ -317,7 +388,12 @@ impl Session {
 
     fn audit(&mut self) -> Result<Value, RpcError> {
         let audit = kernel::audit()?;
-        Ok(json!({ "entries": kernel::audit_entries_for(&audit, self.task_id) }))
+        let mut task_ids = vec![self.task_id];
+        task_ids.extend(self.call_tasks.values().copied());
+        Ok(json!({
+            "entries": kernel::audit_entries_for(&audit, &task_ids),
+            "calls": self.call_tasks,
+        }))
     }
 
     fn end(&mut self) -> Result<(), RpcError> {

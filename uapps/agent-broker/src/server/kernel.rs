@@ -71,6 +71,24 @@ pub fn create_task(workspace: &Path, exec_images: &[PathBuf]) -> Result<Fd, RpcE
         ));
     }
     let mut spec = format!("fs.read {workspace}\nfs.write {workspace}\nspawn 32\nmem 268435456\n");
+    spec.push_str(&exec_spec(exec_images)?);
+    let spec =
+        CString::new(spec).map_err(|_| RpcError::invalid_params("task spec contains NUL"))?;
+    Fd::new(private3(
+        AGENT_TASK_CREATE,
+        spec.as_ptr() as usize,
+        0,
+        CLONE_NEWNS,
+    )?)
+    .map_err(Into::into)
+}
+
+/// The lines every task needs just to run programs: the configured program
+/// images (`fs.read` + `fs.exec`) and `/dev/null`, which a shell opens for
+/// the input of any command it runs in the background. A per-call task needs
+/// them too, so they go into both the session's spec and every call's.
+pub fn exec_spec(exec_images: &[PathBuf]) -> Result<String, RpcError> {
+    let mut spec = String::from("fs.read /dev/null\nfs.write /dev/null\n");
     for image in exec_images {
         match image_identity(image) {
             Ok(identity) => {
@@ -89,15 +107,30 @@ pub fn create_task(workspace: &Path, exec_images: &[PathBuf]) -> Result<Fd, RpcE
             Err(error) => return Err(error),
         }
     }
+    Ok(spec)
+}
+
+/// Derives a task from the caller's own task.
+///
+/// The kernel derives from the calling process's task and drops every line
+/// the caller's task does not cover, so a worker can only ever create
+/// something narrower than its session. The task shares the caller's mount
+/// namespace, so it sees the session's staged workspace.
+///
+/// The descriptor is close-on-exec: commands the worker runs later must not
+/// inherit a handle to another call's task.
+pub fn create_subtask(spec: &str) -> Result<Fd, RpcError> {
     let spec =
         CString::new(spec).map_err(|_| RpcError::invalid_params("task spec contains NUL"))?;
-    Fd::new(private3(
-        AGENT_TASK_CREATE,
-        spec.as_ptr() as usize,
-        0,
-        CLONE_NEWNS,
-    )?)
-    .map_err(Into::into)
+    let fd = Fd::new(private3(AGENT_TASK_CREATE, spec.as_ptr() as usize, 0, 0)?)?;
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: fcntl only updates the flags of a descriptor this object owns.
+    unsafe {
+        if libc::fcntl(fd.0, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    Ok(fd)
 }
 
 pub fn create_transaction(task: &Fd, workspace: &Path) -> Result<Fd, RpcError> {
@@ -197,14 +230,19 @@ pub fn transaction_manifest(transaction: &Fd) -> Result<String, RpcError> {
     read_transaction_text(transaction, TXN_DIFF)
 }
 
-/// Keeps the audit records whose acting task is `task_id`.
+/// Keeps the audit records whose acting task is one of `task_ids`.
 ///
-/// The ring is global; a session must only see what its own task did.
-pub fn audit_entries_for(audit: &str, task_id: u64) -> Vec<String> {
-    let actor = format!("task={task_id}");
+/// The ring is global; a session must only see what its own task and the
+/// per-call tasks derived from it did.
+pub fn audit_entries_for(audit: &str, task_ids: &[u64]) -> Vec<String> {
+    let actors: Vec<String> = task_ids.iter().map(|id| format!("task={id}")).collect();
     audit
         .lines()
-        .filter(|line| line.split_whitespace().nth(1) == Some(actor.as_str()))
+        .filter(|line| {
+            line.split_whitespace()
+                .nth(1)
+                .is_some_and(|actor| actors.iter().any(|wanted| wanted == actor))
+        })
         .map(str::to_string)
         .collect()
 }
@@ -382,10 +420,21 @@ mod tests {
                      2 task=7 uid=0 agent=1 open c0 deny\n\
                      3 task=17 uid=0 agent=1 open c0 deny\n\
                      4 task=7 uid=0 agent=1 revoke 0 allow\n";
-        let entries = audit_entries_for(audit, 7);
+        let entries = audit_entries_for(audit, &[7]);
         assert_eq!(entries.len(), 2);
         assert!(entries[0].contains("open c0 deny"));
         assert!(entries[1].contains("revoke"));
+    }
+
+    #[test]
+    fn audit_includes_the_per_call_tasks_of_the_session() {
+        let audit = "1 task=7 uid=0 agent=1 open c0 deny
+                     2 task=17 uid=0 agent=1 open c0 deny
+                     3 task=170 uid=0 agent=1 open c0 deny
+";
+        let entries = audit_entries_for(audit, &[7, 17]);
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|entry| !entry.contains("task=170")));
     }
 
     #[test]

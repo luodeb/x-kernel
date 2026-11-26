@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub const JSONRPC_VERSION: &str = "2.0";
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 #[derive(Debug, Deserialize)]
 pub struct Request {
@@ -130,6 +130,80 @@ pub struct SessionParams {
     pub session_id: String,
 }
 
+/// What an approver lets one tool call do: paths it may read and write, and
+/// how many processes it may run. Rendered into a task spec that the kernel
+/// derives from the session task, so it can only ever narrow the session.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GrantSpec {
+    #[serde(default)]
+    pub read: Vec<String>,
+    #[serde(default)]
+    pub write: Vec<String>,
+    #[serde(default)]
+    pub spawn: Option<u32>,
+}
+
+/// Upper bound on paths in one grant; a grant is a short, reviewed list.
+const MAX_GRANT_PATHS: usize = 32;
+/// Process budget of a per-call task when the approver names none.
+const DEFAULT_CALL_SPAWN: u32 = 8;
+/// Memory budget of a per-call task, matching the session task.
+const CALL_MEMORY_BYTES: u64 = 268_435_456;
+
+impl GrantSpec {
+    /// Renders the grant as kernel task-spec lines.
+    ///
+    /// Paths must be absolute and free of control characters: a newline
+    /// inside a path would smuggle in a spec line the approver never wrote.
+    pub fn render(&self) -> Result<String, RpcError> {
+        if self.read.len() + self.write.len() > MAX_GRANT_PATHS {
+            return Err(RpcError::invalid_params(format!(
+                "a grant may name at most {MAX_GRANT_PATHS} paths"
+            )));
+        }
+        let mut spec = String::new();
+        for (kind, paths) in [("fs.read", &self.read), ("fs.write", &self.write)] {
+            for path in paths {
+                if !path.starts_with('/') {
+                    return Err(RpcError::invalid_params(format!(
+                        "grant path must be absolute: {path}"
+                    )));
+                }
+                if path.chars().any(char::is_control) {
+                    return Err(RpcError::invalid_params(
+                        "grant path contains control characters",
+                    ));
+                }
+                spec.push_str(&format!("{kind} {path}\n"));
+            }
+        }
+        let spawn = self.spawn.unwrap_or(DEFAULT_CALL_SPAWN);
+        if spawn == 0 {
+            return Err(RpcError::invalid_params(
+                "grant spawn must be at least 1: the call itself is a process",
+            ));
+        }
+        spec.push_str(&format!("spawn {spawn}\nmem {CALL_MEMORY_BYTES}\n"));
+        Ok(spec)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantParams {
+    pub session_id: String,
+    pub tool_call_id: String,
+    pub grant: GrantSpec,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallParams {
+    pub session_id: String,
+    pub tool_call_id: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommitParams {
@@ -185,6 +259,44 @@ mod tests {
         assert!(!token_matches("secret", Some("secrex")));
         assert!(!token_matches("secret", Some("secret-longer")));
         assert!(!token_matches("secret", None));
+    }
+
+    #[test]
+    fn grants_render_as_narrow_task_specs() {
+        let grant = GrantSpec {
+            read: vec!["/workspace".to_string()],
+            write: vec!["/workspace/out".to_string()],
+            spawn: Some(4),
+        };
+        assert_eq!(
+            grant.render().expect("render"),
+            "fs.read /workspace\nfs.write /workspace/out\nspawn 4\nmem 268435456\n"
+        );
+        assert!(
+            GrantSpec::default()
+                .render()
+                .expect("empty")
+                .starts_with("spawn 8\n")
+        );
+    }
+
+    #[test]
+    fn grants_cannot_smuggle_spec_lines_or_relative_paths() {
+        let smuggled = GrantSpec {
+            read: vec!["/workspace\nfs.write /etc".to_string()],
+            ..GrantSpec::default()
+        };
+        assert!(smuggled.render().is_err());
+        let relative = GrantSpec {
+            write: vec!["workspace".to_string()],
+            ..GrantSpec::default()
+        };
+        assert!(relative.render().is_err());
+        let no_process = GrantSpec {
+            spawn: Some(0),
+            ..GrantSpec::default()
+        };
+        assert!(no_process.render().is_err());
     }
 
     #[test]

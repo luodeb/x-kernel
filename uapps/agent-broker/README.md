@@ -53,6 +53,7 @@ Agent 结束后，`xagent-pi` 打印 Seal manifest 和 SHA-256，默认等待人
 
 - `session.create / seal / commit / rollback / abort / end`；
 - 协议 0.2 新增 `session.revoke / status / audit`：不杀进程地收回任务权限，读出内核状态和本任务审计；
+- 协议 0.3 新增 `session.grant / call.revoke`：审批层为一次工具调用给一份更窄的清单，这次调用在会话任务派生出的任务里执行，事后可以只收回这一次；
 - `tool.call`：`read / ls / grep / find / write / edit / bash`；
 - 换行分隔 JSON-RPC 2.0，一次 TCP 连接一个请求；
 - `network=false` 和 `transaction=true` 强制检查；
