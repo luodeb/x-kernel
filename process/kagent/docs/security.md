@@ -37,12 +37,15 @@ is therefore a hole this crate cannot see; the call sites are listed in
 | T-16 | A task with no `net.connect` grant still reaches the network or a local service | High | Only `connect` was judged: a UDP `sendto` with a destination address, a connect or send to a Unix socket (pathname or abstract), and raw IP, packet, vsock or netlink sockets all bypassed the grant | Addressed inet sends are judged as connects; pathname Unix sockets need `fs.write` on the socket file; abstract names are reachable only when bound inside the caller's subtree of tasks; restricted tasks cannot create raw, packet, vsock or netlink sockets. Found by the guardscope path evaluation (experiments/after-approval, E5): 20/20 out-of-grant cases refused afterwards. Residual: `accept`ed connections are not stamped; `socketpair` ends inherited across the task boundary are not judged. |
 | T-17 | A task acts on processes outside its own subtree: kills or stops the Broker, `kill(-1)`s the system, renices or re-limits other processes, or copies a descriptor out of an unrestricted process with `pidfd_getfd` and uses it with that process's authority | High | `kill` and the queued-signal calls had no permission check at all; the scheduling, limit and process-group setters checked only credentials, which a root agent passes | `TaskAuthority::check_reach`: a restricted task reaches only its own task and tasks derived from it; group and broadcast signals skip unreachable members. Residual: reading another process's scheduling parameters, limits or ids is not judged. |
 | T-18 | A task creates a Unix socket file outside its grants by binding to a path there | High | knet created the socket file with `Path::mknod`, below the by-name creators that ask `check_create` | knet calls `kvfs::check_create_access` on the parent and name before creating the file; an existing name still reports `EADDRINUSE` first. Residual: binding an inet port is not judged, so a task may listen, though it may not connect out. |
+| T-19 | A syscall or command that passes no hook lets a task act outside its grants, because nobody wired it | High | a handler added to the dispatch table, or an existing one with an effect no hook judges (`mount`, `mknod`, `sethostname`, System V IPC, network-configuration `ioctl`, ...) | ksyscall classifies every dispatched syscall and asks `check_unhooked` for denied and unclassified ones; kagent refuses them with `EPERM` for a restricted task and records `syscall`. A unit test fails for an unclassified dispatch arm. Residual: reads that do not open the object (`stat`, `access`, `readlink`, `getxattr`, `statfs`, inotify watches) are not judged, as in Landlock. |
 
 ## Verification
 
 - `ut-tests/task.rs`: parsing, covering, narrowing, budgets, anchors, revocation
   down the derivation chain, descriptor authority, reach limited to the
-  task's own subtree.
+  task's own subtree, unhooked syscalls refused only to restricted tasks.
+- `core/ksyscall/ut-tests/syscall_class/tests.rs`: every dispatch arm has a
+  class and every class has an arm.
 - `ut-tests/syscall.rs`: the `agent_ctl` argument block and the unassigned part
   of the range.
 - `process/kprocess/ut-tests/task_authority.rs`: fork binding and install

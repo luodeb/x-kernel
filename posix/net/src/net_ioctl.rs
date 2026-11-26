@@ -112,8 +112,14 @@ pub fn handle_net_ioctl(fd: i32, cmd: u32, arg: usize) -> KResult<Option<isize>>
     if sock_from_file(&file).is_err() {
         return Err(KError::NotATty);
     }
-    if is_net_ioctl_write(cmd) && !kprocess::current_cred().has_cap(kcred::CAP_NET_ADMIN) {
-        return Err(KError::from(LinuxError::EPERM));
+    if is_net_ioctl_write(cmd) {
+        if !kprocess::current_cred().has_cap(kcred::CAP_NET_ADMIN) {
+            return Err(KError::from(LinuxError::EPERM));
+        }
+        // Interface addresses, flags and routes are the system's, not the
+        // socket's: the descriptor check above says nothing about them, and no
+        // Agent Task hook judges them, so a confined caller is refused.
+        kprocess::task_authority::check_unhooked(linux_raw_sys::general::__NR_ioctl)?;
     }
 
     match cmd {

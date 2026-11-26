@@ -110,6 +110,14 @@ pub fn handle_syscall(uctx: &mut UserContext) -> UserThreadRuntimeAction {
         return seccomp_decision;
     }
 
+    // An Agent Task is enforced at hooks; a syscall no hook judges is refused
+    // to a confined caller, including any added to this table without a class.
+    // See `syscall_class`.
+    if let Err(refusal) = crate::syscall_class::admit(sysno) {
+        uctx.set_retval(refusal.into_syscall_return() as _);
+        return UserThreadRuntimeAction::Continue;
+    }
+
     let result = match sysno {
         // fs ctl
         Sysno::ioctl => {

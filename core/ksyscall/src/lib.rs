@@ -30,6 +30,7 @@ mod notify;
 mod private_syscall;
 mod sync;
 mod sys;
+mod syscall_class;
 mod task;
 mod time;
 mod vfs;

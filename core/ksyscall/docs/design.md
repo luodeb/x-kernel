@@ -550,6 +550,49 @@ sits in dispatch:
   builds an ordinary `CloneRequest` with the child's authority bound
   (`CloneRequest::set_task_authority`).
 
+## Syscall classes and default deny for confined callers
+
+An Agent Task is enforced at hooks, not in this crate: opens and path changes
+(`kvfs::OpenAccessPolicy`), descriptor use (`Files::get_file`), sockets, and
+fork, exec, setns, mmap and acting on another process
+(`kprocess::TaskAuthority`). A handler that has an effect outside the caller
+without passing one of them is an escape, and a handler added to the dispatch
+table is exactly that until someone wires it.
+
+`src/syscall_class.rs` therefore gives every arm of the dispatch table a class:
+the checked entry it goes through (`Path`, `Descriptor`, `Socket`, `Process`),
+`NoSideEffect`, or `Denied`. `handle_syscall` calls `syscall_class::admit`
+after seccomp and before the `match`. A syscall whose class names a checked
+entry or no side effect returns at once, before any authority is looked up; a
+`Denied` or unclassified one asks `TaskAuthority::check_unhooked`, which kagent
+answers with `EPERM` for a restricted task and every other authority answers
+with "allowed". Unconfined processes therefore see no change, and a syscall
+without a handler still reports `ENOSYS` to them.
+
+- **The table is checked against the dispatch source.**
+  `ut-tests/syscall_class/tests.rs` reads `src/dispatch.rs` with
+  `include_str!`, collects every `Sysno::` the `match` names before its
+  fallback arm, and fails if one has no class or if the table classifies a
+  syscall the `match` no longer names. Adding an arm without a decision fails
+  the unit tests; if the test is skipped anyway, the new syscall is refused to
+  confined callers rather than open to them.
+- **What `Denied` holds today.** `mount`, `umount2`, `pivot_root`, `chroot`
+  (outside the path rules); `mknod`/`mknodat` (a device node in the workspace
+  would open the raw device under a workspace grant); `sethostname`, `reboot`,
+  `settimeofday`, `clock_settime`, `syslog`, `quotactl`, `quotactl_fd`
+  (system-wide); System V `msg*` and `shm*` (global keys, a channel to any
+  process); `bpf`; and the calls that only return a placeholder descriptor
+  (`fanotify_init`, `userfaultfd`, `perf_event_open`, `io_uring_setup`,
+  `fsopen`, `fspick`, `open_tree`, `memfd_secret`). Network-configuration
+  `ioctl`s (`SIOCS*`, `SIOCADDRT`, `SIOCDELRT`) ask the same hook in posix-net.
+- **Private syscalls are not in the table.** `agent_ctl` is dispatched before
+  the `Sysno` lookup and is judged by kagent itself.
+- **Classes name the entry, not every effect.** Reads that do not open the
+  object (`stat`, `access`, `readlink`, `getxattr`, `statfs`, inotify watches)
+  are `NoSideEffect`, as Landlock leaves them unjudged; an inet `bind` is
+  `Socket` although only Unix binds are judged. kagent's `docs/security.md`
+  lists these residuals.
+
 ## Resource-limit syscall copy ordering
 
 `prlimit64` reads the optional new-limit object before publishing any old-limit

@@ -69,6 +69,10 @@ impl TaskAuthority for Narrow {
     fn check_reach(&self, _target: &dyn TaskAuthority, _target_pid: u32) -> KResult<()> {
         Err(KError::OperationNotPermitted)
     }
+
+    fn check_unhooked(&self, _sysno: u32) -> KResult<()> {
+        Err(KError::OperationNotPermitted)
+    }
 }
 
 fn fork_config() -> crate::ProcessForkConfig {

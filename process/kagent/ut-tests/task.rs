@@ -306,6 +306,18 @@ fn a_revoked_task_still_reaches_its_own_subtree() {
     );
 }
 
+/// A syscall no hook judges is refused to a restricted task and only to it.
+#[def_test]
+fn an_unhooked_syscall_is_refused_only_to_a_restricted_task() {
+    let task = restricted("fs.read /");
+    assert_eq!(
+        task.check_unhooked(40),
+        Err(kerrno::KError::OperationNotPermitted)
+    );
+    assert!(AgentTaskIdentity::system().check_unhooked(40).is_ok());
+    assert!(kprocess::UnrestrictedAuthority.check_unhooked(40).is_ok());
+}
+
 /// A scratch tree under the kernel root, named by `tag` so tests do not share
 /// state and a rerun on the same disk image reuses what is already there:
 ///

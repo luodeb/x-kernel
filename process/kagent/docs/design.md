@@ -48,8 +48,9 @@ repository root; this section records what the crate enforces and where.
   `check_link`), attribute changes (`check_setattr`), socket creation
   (`check_socket`), connect and addressed sends (literal peer), Unix socket
   reach (`check_unix_path`, `check_unix_abstract`), setns (bundle membership),
-  mmap (subtree budget) and acting on another process (`check_reach`). kvfs,
-  knet, posix, kexec and ksyscall call
+  mmap (subtree budget), acting on another process (`check_reach`) and every
+  syscall no other hook judges (`check_unhooked`). kvfs, knet, posix, kexec
+  and ksyscall call
   in through `kvfs::OpenAccessPolicy` or `kprocess::TaskAuthority`; none of
   them names this crate.
 - **Namespace and attribute changes.** Creating or removing an entry writes
@@ -90,6 +91,12 @@ repository root; this section records what the crate enforces and where.
   out of reach. Before this hook `kill` had no permission check at all, so a
   task could signal the Broker or `kill(-1)` the system. Revocation does not
   narrow reach: everything reachable is in the revoked subtree already.
+- **Default deny.** ksyscall classifies every syscall it dispatches by the
+  hook it passes (`core/ksyscall/src/syscall_class.rs`) and asks
+  `check_unhooked` for the ones it classifies as denied or not at all; a
+  restricted task gets `EPERM`, audited as `syscall` with the number. A
+  network-configuration `ioctl` asks the same. So a hook nobody wrote yet, or
+  a syscall added without a decision, fails closed for a task instead of open.
 - **Revocation is chain-wide.** Every acquisition point asks
   `is_withdrawn_in_chain()`, so revoking a task also withdraws its
   descendants. `is_revoked()` is display-only.
@@ -107,7 +114,7 @@ repository root; this section records what the crate enforces and where.
 - **Audit.** A fixed 128-entry ring (`record`) keeps derive, revoke, end and
   every refusal (`open`, `create`, `remove`, `rename`, `link`, `setattr`,
   `socket`, `connect`, `unix`, `map`, `use`, `reach` with the target pid,
-  ...). It is memory
+  `syscall` with the syscall number, ...). It is memory
   only; nothing is persisted.
 
 ## Private syscall range

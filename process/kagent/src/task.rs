@@ -1726,6 +1726,18 @@ impl TaskAuthority for AgentTaskIdentity {
         Err(KError::OperationNotPermitted)
     }
 
+    /// A restricted task is refused every syscall no other hook judges, so an
+    /// enforcement point nobody wired yet stays closed instead of open. The
+    /// refusal is `EPERM`, the answer Linux gives an unprivileged caller of
+    /// most of these (`mount`, `reboot`, `sethostname`, ...).
+    fn check_unhooked(&self, sysno: u32) -> KResult<()> {
+        if self.is_unrestricted() {
+            return Ok(());
+        }
+        record(self, "syscall", u64::from(sysno), false);
+        Err(KError::OperationNotPermitted)
+    }
+
     /// Enforces the memory limit against what the subtree has mapped **right
     /// now**: a counter decremented on every unmap, failure and exit path
     /// drifts, and a drifted limit is worse than none because it looks

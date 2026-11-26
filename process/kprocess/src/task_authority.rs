@@ -80,6 +80,12 @@ pub trait TaskAuthority: Any + Send + Sync {
     /// limits, moving it to another process group, or copying one of its
     /// descriptors. A process acting on itself is never asked.
     fn check_reach(&self, target: &dyn TaskAuthority, target_pid: u32) -> KResult<()>;
+
+    /// Judges a syscall, `sysno`, that passes none of the hooks above: one the
+    /// syscall table classifies as denied to a confined caller or does not
+    /// classify at all, or a command whose effect no hook covers (a network
+    /// configuration `ioctl`). This is where a hook nobody wrote yet ends up.
+    fn check_unhooked(&self, sysno: u32) -> KResult<()>;
 }
 
 /// The authority of the boot task: everything is allowed.
@@ -143,6 +149,10 @@ impl TaskAuthority for UnrestrictedAuthority {
     fn check_reach(&self, _target: &dyn TaskAuthority, _target_pid: u32) -> KResult<()> {
         Ok(())
     }
+
+    fn check_unhooked(&self, _sysno: u32) -> KResult<()> {
+        Ok(())
+    }
 }
 
 /// The calling process's authority, or `None` for a kernel task, which has no
@@ -198,6 +208,11 @@ pub fn check_reach(target: &crate::Process) -> KResult<()> {
     caller
         .task_authority()
         .check_reach(target.task_authority().as_ref(), target.pid())
+}
+
+/// [`TaskAuthority::check_unhooked`] for the calling process.
+pub fn check_unhooked(sysno: u32) -> KResult<()> {
+    current_authority().map_or(Ok(()), |authority| authority.check_unhooked(sysno))
 }
 
 /// [`TaskAuthority::descriptor_authority`] for the calling process.
