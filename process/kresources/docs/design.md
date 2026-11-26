@@ -38,12 +38,21 @@ slots, and the limits lock protects limit pairs. `with_fd_table` holds an owner
 read guard through its callback, preventing concurrent detach during that table
 operation. Mutating operations retain that guard through slot removal and pin
 the selected table until close callbacks finish. Callers read the descriptor
-limit before insertion; the limits lock is not nested with table locks. `fd_table()` returns an independent
+limit before insertion; the limits lock is not nested with table locks. `fd_table_unchecked()` returns an independent
 strong reference; it can outlive detachment and must not be treated as evidence
 that the task still has a files owner. It does not keep descriptors open:
 last-binding cleanup drains the table while such references remain.
 `fork()` prepares a shared or private binding under the binding guard. Only these
 bindings participate in the sharing check used by unshare.
+
+`get_file` is the checked way to a descriptor's file: it re-asks the authority
+the file was opened under on every use, which is what makes revocation reach
+descriptors that already exist. The two ways around it say so in their names.
+`with_fd_table_unchecked` is for the `fcntl` record-lock revalidation (its file
+was already checked) and init-process stdio setup; `fd_table_unchecked` is for
+descriptor numbers and lock owners (`/proc/<pid>/fd`, `select`, `fcntl`). Code
+that takes a file out of either must call `VfsFile::check_authority` itself, as
+`select` does.
 
 `CurrentFiles::duplicate_file_from` snapshots the process soft limit before
 calling `TaskFiles::duplicate_file_from`, so the limits guard is released before
@@ -99,12 +108,13 @@ File-lock cleanup pins the selected table through each close callback so its
 address-based POSIX owner cannot be reused during cleanup. Binding selection and
 slot removal share the outer owner read guard. Blocking record-lock callers must
 release that guard before waiting and revalidate the current binding with
-`with_fd_table` before reporting success.
+`with_fd_table_unchecked` before reporting success.
 
 `FdTableOwner` separates binding lifetime from table-storage lifetime. There is
 no manually maintained owner count: `Arc<FdTableOwner>` counts sharing bindings,
 while temporary `FdTableRef` handles only pin storage and expose read-only access.
-Mutations use `with_fd_table` or borrow the owner under the binding guard; the
+Mutations use `with_fd_table` (crate-private) or borrow the owner under the
+binding guard; the
 writable table reference cannot escape that lifetime. Last-owner
 Drop removes and closes one descriptor at a time, outside table locks, without
 allocating a cleanup collection. Once drained, later table Drop closes nothing.

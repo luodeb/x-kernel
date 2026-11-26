@@ -999,7 +999,7 @@ impl SimpleDirOps for ThreadFdDir {
             return Ok(KBox::new(iter::empty())?);
         };
         let resources = task.as_thread().files();
-        let Ok(fd_table) = resources.fd_table() else {
+        let Ok(fd_table) = resources.fd_table_unchecked() else {
             return Ok(KBox::new(iter::empty())?);
         };
         let ids = fd_table
@@ -1045,7 +1045,7 @@ impl SimpleDirOps for ThreadFdInfoDir {
         let Some(task) = self.task.upgrade() else {
             return Ok(KBox::new(iter::empty())?);
         };
-        let Ok(fd_table) = task.as_thread().files().fd_table() else {
+        let Ok(fd_table) = task.as_thread().files().fd_table_unchecked() else {
             return Ok(KBox::new(iter::empty())?);
         };
         let ids = fd_table

@@ -74,7 +74,7 @@ fn do_select(
     );
 
     let resources = kprocess::current_files();
-    let fd_table = resources.fd_table()?;
+    let fd_table = resources.fd_table_unchecked()?;
     let fd_table = fd_table.read();
     let mut fds = Vec::with_capacity(nfds);
     let mut fd_indices = Vec::with_capacity(nfds);
@@ -90,6 +90,10 @@ fn do_select(
             .ok_or(KError::BadFileDescriptor)?
             .file()
             .clone();
+        // The table is read directly to resolve every descriptor under one
+        // lock, so the per-use re-check `Files::get_file` would make happens
+        // here: readiness is information a revoked descriptor must not give.
+        f.check_authority()?;
         let mut events = IoEvents::empty();
         events.set(IoEvents::IN, is_read);
         events.set(IoEvents::OUT, is_write);

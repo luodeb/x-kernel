@@ -91,7 +91,7 @@ fn blocked_posix_lock_does_not_force_files_unshare() {
     let held_file = kprocess::current_files().get_file(held_fd).unwrap();
     let waiter = ktask::current().clone();
     let files = waiter.as_thread().files();
-    let original_table = files.fd_table().unwrap();
+    let original_table = files.fd_table_unchecked().unwrap();
     let mut lock = TestUserValue::from_value(flock(F_WRLCK, 0, 0, 0)).unwrap();
     let arg = lock.as_user_ptr() as usize;
     sys_fcntl(held_fd, F_SETLK as _, arg).unwrap();
@@ -152,7 +152,7 @@ fn blocked_posix_lock_does_not_force_files_unshare() {
     assert!(released_before_wake.load(Ordering::Acquire));
     assert_eq!(
         original_table.read().lock_owner(),
-        files.fd_table().unwrap().read().lock_owner()
+        files.fd_table_unchecked().unwrap().read().lock_owner()
     );
     lock.write(flock(F_WRLCK, 0, 0, 0));
     sys_fcntl(fd, F_OFD_GETLK as _, arg).unwrap();
@@ -174,7 +174,7 @@ fn blocked_posix_lock_reinstalls_after_shared_files_unshare() {
     // Keep the old binding alive through the final query: dropping it earlier
     // would clean stale locks and hide a missing cleanup in the retry path.
     let shared_files = ktask::current().as_thread().files().fork(true).unwrap();
-    let old_owner = shared_files.fd_table().unwrap().read().lock_owner();
+    let old_owner = shared_files.fd_table_unchecked().unwrap().read().lock_owner();
     let mut lock = TestUserValue::from_value(flock(F_WRLCK, 0, 0, 0)).unwrap();
     let arg = lock.as_user_ptr() as usize;
     sys_fcntl(fd, F_OFD_SETLK as _, arg).unwrap();
@@ -206,7 +206,7 @@ fn blocked_posix_lock_reinstalls_after_shared_files_unshare() {
         ktask::current()
             .as_thread()
             .files()
-            .fd_table()
+            .fd_table_unchecked()
             .unwrap()
             .read()
             .lock_owner()

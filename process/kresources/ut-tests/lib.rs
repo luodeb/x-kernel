@@ -110,7 +110,7 @@ fn test_exit_files_detaches_fd_table() {
 
     files.exit_files();
 
-    assert_eq!(files.fd_table().err(), Some(kerrno::KError::NoSuchProcess));
+    assert_eq!(files.fd_table_unchecked().err(), Some(kerrno::KError::NoSuchProcess));
     assert_eq!(files.fork(true).err(), Some(kerrno::KError::NoSuchProcess));
 }
 
@@ -129,13 +129,13 @@ fn test_shared_fd_table_lives_until_last_files_owner_exits() {
     let first = TaskFiles::new(FdTableOwner::new_shared());
     let second = first.fork(true).unwrap();
     // A temporary reference must not count as a binding.
-    let reference = first.fd_table().unwrap();
+    let reference = first.fd_table_unchecked().unwrap();
     let lock_owner = reference.read().lock_owner();
 
     first.exit_files();
     // The surviving binding still owns the descriptors.
     assert_eq!(reference.read().lock_owner(), lock_owner);
-    assert!(second.fd_table().is_ok());
+    assert!(second.fd_table_unchecked().is_ok());
 
     second.exit_files();
     // The last binding drained the table even though `reference` is retained.
@@ -222,11 +222,11 @@ fn test_rlimit_exchange_rejects_invalid_updates_without_mutation() {
 #[def_test]
 fn temporary_table_references_do_not_force_unshare() {
     let files = TaskFiles::new(FdTableOwner::new_shared());
-    let table = files.fd_table().unwrap();
+    let table = files.fd_table_unchecked().unwrap();
     files.unshare_fd_table().unwrap();
     assert_eq!(
         table.read().lock_owner(),
-        files.fd_table().unwrap().read().lock_owner()
+        files.fd_table_unchecked().unwrap().read().lock_owner()
     );
 }
 
@@ -234,14 +234,14 @@ fn temporary_table_references_do_not_force_unshare() {
 fn shared_bindings_still_copy_on_unshare() {
     let first = TaskFiles::new(FdTableOwner::new_shared());
     let second = first.fork(true).unwrap();
-    let old_table = first.fd_table().unwrap();
+    let old_table = first.fd_table_unchecked().unwrap();
     second.unshare_fd_table().unwrap();
     assert_eq!(
         old_table.read().lock_owner(),
-        first.fd_table().unwrap().read().lock_owner()
+        first.fd_table_unchecked().unwrap().read().lock_owner()
     );
     assert_ne!(
         old_table.read().lock_owner(),
-        second.fd_table().unwrap().read().lock_owner()
+        second.fd_table_unchecked().unwrap().read().lock_owner()
     );
 }

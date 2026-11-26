@@ -87,7 +87,7 @@ file release.
 
 Descriptor close retains the selected table until POSIX-lock cleanup completes.
 This prevents owner-address reuse after concurrent replacement. A blocking
-record-lock caller must revalidate the binding and fd under `with_fd_table`;
+record-lock caller must revalidate the binding and fd under `with_fd_table_unchecked`;
 a retained table reference alone does not prove current ownership.
 
 Binding references use `Arc<FdTableOwner>`; temporary table references cannot

@@ -53,7 +53,13 @@ impl TaskFiles {
         }))
     }
 
-    /// Returns temporary read-only access to the attached table.
+    /// Returns temporary read-only access to the attached table, **without**
+    /// the authority re-check [`Self::get_file`] performs.
+    ///
+    /// A file read out of this table may have been obtained under an authority
+    /// that has since been withdrawn. Use it for descriptor numbers and lock
+    /// owners, or call [`kvfs::VfsFile::check_authority`] on every file before
+    /// using it; anything else is a way around revocation.
     ///
     /// This pins storage and lock-owner identity, not descriptor ownership. The
     /// last binding may drain its descriptors while this reference exists.
@@ -62,7 +68,7 @@ impl TaskFiles {
     ///
     /// Returns [`KError::NoSuchProcess`] after the task has released its files
     /// owner.
-    pub fn fd_table(&self) -> KResult<FdTableRef> {
+    pub fn fd_table_unchecked(&self) -> KResult<FdTableRef> {
         self.fd_table
             .read()
             .as_ref()
@@ -77,13 +83,31 @@ impl TaskFiles {
     ///
     /// # Errors
     /// Returns `NoSuchProcess` after detachment, or the callback's error.
-    pub fn with_fd_table<R>(
+    fn with_fd_table<R>(
         &self,
         access_fn: impl FnOnce(&RwLock<FdTable>) -> KResult<R>,
     ) -> KResult<R> {
         let binding = self.fd_table.read();
         let owner = binding.as_ref().ok_or(KError::NoSuchProcess)?;
         access_fn(owner.table())
+    }
+
+    /// [`Self::with_fd_table`] for code outside this crate, **without** the
+    /// authority re-check [`Self::get_file`] performs on every descriptor.
+    ///
+    /// Only two callers need the raw table: the `fcntl` lock path, which has
+    /// already resolved its file through a checked path and only re-validates
+    /// that the descriptor still names it, and init-process setup, which fills
+    /// a table before anything runs under it. A new caller that reads a file
+    /// out of the table must call [`kvfs::VfsFile::check_authority`] itself.
+    ///
+    /// # Errors
+    /// Returns `NoSuchProcess` after detachment, or the callback's error.
+    pub fn with_fd_table_unchecked<R>(
+        &self,
+        access_fn: impl FnOnce(&RwLock<FdTable>) -> KResult<R>,
+    ) -> KResult<R> {
+        self.with_fd_table(access_fn)
     }
 
     fn close_descriptors(

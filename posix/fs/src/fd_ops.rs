@@ -241,13 +241,13 @@ fn lock_request(file: &VfsFile, owner: FileLockOwner, lock: &k_flock64) -> KResu
 }
 
 fn fcntl_lock(fd: c_int, cmd: u32, arg: usize) -> KResult<isize> {
-    let mut table = kprocess::current_files().fd_table()?;
+    let mut table = kprocess::current_files().fd_table_unchecked()?;
     let (file, files_owner) = {
         let table = table.read();
         (table.get_file(fd)?, table.lock_owner())
     };
-    // The one descriptor path that reads the table directly instead of going
-    // through `Files::get_file`; a revoked open file must not take locks either.
+    // This path reads the table directly instead of going through
+    // `Files::get_file`; a revoked open file must not take locks either.
     file.check_authority()?;
     if file.is_path() {
         return Err(KError::BadFileDescriptor);
@@ -302,7 +302,7 @@ fn fcntl_lock(fd: c_int, cmd: u32, arg: usize) -> KResult<isize> {
             // descriptor after waiting; a table this thread unshared while
             // blocked must not turn an installation on an obsolete owner into
             // success.
-            let installed = kprocess::current_files().with_fd_table(|current| {
+            let installed = kprocess::current_files().with_fd_table_unchecked(|current| {
                 let descriptors = current.read();
                 let is_current = descriptors.lock_owner() == request.owner();
                 let is_open = descriptors
@@ -328,7 +328,7 @@ fn fcntl_lock(fd: c_int, cmd: u32, arg: usize) -> KResult<isize> {
             }
             // Preserve the original absolute range across retries (SEEK_CUR
             // and SEEK_END must not be re-evaluated after a blocking wait).
-            table = kprocess::current_files().fd_table()?;
+            table = kprocess::current_files().fd_table_unchecked()?;
             let owner = table.read().lock_owner();
             request = FileLock::new(
                 owner,

@@ -1396,7 +1396,7 @@ fn test_exit_owners_detach_before_process_exit_publication() {
     let fs_context = proc.fs_context().unwrap();
 
     assert!(proc.address_space().is_ok());
-    assert!(resources.fd_table().is_ok());
+    assert!(resources.fd_table_unchecked().is_ok());
     assert!(proc.fs_context().is_ok());
     assert!(proc.mnt_ns().is_ok());
     assert!(proc.uts_ns().is_ok());
@@ -1419,7 +1419,7 @@ fn test_exit_owners_detach_before_process_exit_publication() {
         Some(kerrno::KError::NoSuchProcess)
     );
     assert_eq!(
-        resources.fd_table().err(),
+        resources.fd_table_unchecked().err(),
         Some(kerrno::KError::NoSuchProcess)
     );
     assert_eq!(proc.fs_context().err(), Some(kerrno::KError::NoSuchProcess));
@@ -1435,7 +1435,7 @@ fn test_exit_owners_detach_before_process_exit_publication() {
     process_exit::finalize_process_exit(&proc);
     assert!(proc.is_exited());
     assert_eq!(
-        resources.fd_table().err(),
+        resources.fd_table_unchecked().err(),
         Some(kerrno::KError::NoSuchProcess)
     );
     assert_eq!(proc.fs_context().err(), Some(kerrno::KError::NoSuchProcess));

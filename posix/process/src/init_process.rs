@@ -170,7 +170,7 @@ pub fn spawn_init_process(
         let fs_context = fs_context_ref.lock();
         thread
             .files()
-            .with_fd_table(|table| add_stdio(&mut table.write(), &fs_context))
+            .with_fd_table_unchecked(|table| add_stdio(&mut table.write(), &fs_context))
             .expect("Failed to add stdio");
     }
 
